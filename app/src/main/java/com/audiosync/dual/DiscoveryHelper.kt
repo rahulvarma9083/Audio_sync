@@ -76,6 +76,33 @@ object DiscoveryHelper {
     }
 
     /**
+     * Finds the local interface IPv4 address that shares a subnet with [peer].
+     * Critical on Android when both Wi-Fi (wlan0) and Hotspot (ap0) are active simultaneously:
+     * binding UDP sockets to ap0's IP forces traffic out the hotspot instead of the default wlan0 route.
+     */
+    fun findLocalAddressForPeer(peer: InetAddress): Inet4Address? {
+        val peerBytes = peer.address
+        if (peerBytes.size != 4) return null
+        val lans = getLanInterfaces()
+        for (lan in lans) {
+            val localBytes = lan.address.address
+            if (localBytes.size != 4) continue
+            val prefix = lan.prefixLength.toInt().coerceIn(8, 30)
+            var match = true
+            for (bit in 0 until prefix) {
+                val byteIdx = bit / 8
+                val mask = 1 shl (7 - (bit % 8))
+                if ((localBytes[byteIdx].toInt() and mask) != (peerBytes[byteIdx].toInt() and mask)) {
+                    match = false
+                    break
+                }
+            }
+            if (match) return lan.address
+        }
+        return null
+    }
+
+    /**
      * Discovers Phone 2 (Receiver) on Wi-Fi or mobile hotspot.
      *
      * Sends discovery probes using:

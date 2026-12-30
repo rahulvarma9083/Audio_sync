@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -168,9 +169,19 @@ class SenderService : Service() {
 
         scope.launch {
             try {
-                peerAddress = InetAddress.getByName(peerIp)
-                audioSocket = DatagramSocket()
-                controlSocket = DatagramSocket().apply { soTimeout = 2000 }
+                val targetAddr = InetAddress.getByName(peerIp)
+                peerAddress = targetAddr
+                val localBind = DiscoveryHelper.findLocalAddressForPeer(targetAddr)
+                audioSocket = if (localBind != null) {
+                    DatagramSocket(InetSocketAddress(localBind, 0))
+                } else {
+                    DatagramSocket()
+                }
+                controlSocket = if (localBind != null) {
+                    DatagramSocket(InetSocketAddress(localBind, 0)).apply { soTimeout = 2000 }
+                } else {
+                    DatagramSocket().apply { soTimeout = 2000 }
+                }
 
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 mediaProjection = mpm.getMediaProjection(resultCode, resultData)
@@ -258,16 +269,19 @@ class SenderService : Service() {
                                 target,
                                 Protocol.AUDIO_PORT
                             )
+                            var sendErr: String? = null
                             try {
                                 sock.send(pkt)
                                 txPackets++
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                sendErr = e.message
                             }
                             val nowMs = System.currentTimeMillis()
                             if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
                                 val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT (app may block capture)"
+                                val errSuffix = if (sendErr != null) "\nSend err: $sendErr" else ""
                                 emitStatus(
-                                    "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms".format(
+                                    "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms$errSuffix".format(
                                         clockSync.rttMs, currentDelayMs
                                     ),
                                     running = true

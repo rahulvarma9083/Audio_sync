@@ -296,7 +296,7 @@ object AcousticCalibrator {
         val nsPerSample = actualSpanNs.toDouble() / length
         val delayMs = ((bestIdx - searchStart).coerceAtLeast(0)) * nsPerSample / 1_000_000.0
 
-        val ok = bestIdx >= 0 && confidence >= 3.0 && bestScore >= 0.12
+        val ok = bestIdx >= 0 && (confidence >= 5.0 || (confidence >= 3.0 && bestScore >= 0.08))
         val msg = if (ok) {
             "Detected at %.1f ms (SNR %.1fx)".format(delayMs, confidence)
         } else {
