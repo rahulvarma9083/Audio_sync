@@ -13,6 +13,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +26,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.TreeMap
 import kotlin.math.abs
 
 class ReceiverService : Service() {
@@ -71,7 +72,14 @@ class ReceiverService : Service() {
     private var ctrlJob: Job? = null
     private var discJob: Job? = null
 
-    private val frameQueue = ConcurrentLinkedQueue<AudioFrame>()
+    private val jitterBuffer = TreeMap<Int, AudioFrame>()
+    private val jitterLock = Any()
+    @Volatile
+    private var reorderedCount: Long = 0L
+    @Volatile
+    private var lostCount: Long = 0L
+    @Volatile
+    private var lastSeqEnqueued: Int = -1
     private val clockSync = ClockSyncEstimator()
 
     @Volatile
@@ -126,7 +134,12 @@ class ReceiverService : Service() {
     private fun startReceiver() {
         stopReceiver()
         isRunning = true
-        frameQueue.clear()
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            lastSeqEnqueued = -1
+        }
+        reorderedCount = 0L
+        lostCount = 0L
         clockSync.reset()
 
         val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -139,7 +152,7 @@ class ReceiverService : Service() {
             try {
                 audioSocket = DatagramSocket(null).apply {
                     reuseAddress = true
-                    receiveBufferSize = 256 * 1024
+                    receiveBufferSize = 512 * 1024
                     bind(InetSocketAddress("0.0.0.0", Protocol.AUDIO_PORT))
                 }
                 controlSocket = DatagramSocket(null).apply {
@@ -156,7 +169,7 @@ class ReceiverService : Service() {
                     Protocol.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 16)
+                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 24)
 
                 audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -313,6 +326,7 @@ class ReceiverService : Service() {
 
     private fun startAudioRecvLoop() {
         recvJob = scope.launch {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val buf = ByteArray(Protocol.AUDIO_PACKET_BYTES + 128)
             val pkt = DatagramPacket(buf, buf.size)
             var rxOk = 0L
@@ -332,8 +346,9 @@ class ReceiverService : Service() {
                             rxFail++
                             val nowMs = System.currentTimeMillis()
                             if (nowMs - lastStatsMs > 1200) {
+                                val qSize = synchronized(jitterLock) { jitterBuffer.size }
                                 emitStatus(
-                                    "RX: $rxOk pkts | fail: $rxFail (re-scan QR?)\nQueue: ${frameQueue.size} | Delay: $targetDelayMs ms",
+                                    "RX: $rxOk pkts | fail: $rxFail (re-scan QR?)\nQueue: $qSize | Delay: $targetDelayMs ms",
                                     running = true
                                 )
                                 lastStatsMs = nowMs
@@ -351,26 +366,37 @@ class ReceiverService : Service() {
                     val captureNs = bb.long
                     val payloadLen = bb.int
                     if (payloadLen <= 0 || bb.remaining() < payloadLen) continue
-                    val pcm = ByteArray(payloadLen)
+                    val alignedLen = payloadLen - (payloadLen % Protocol.FRAME_BYTES)
+                    if (alignedLen <= 0) continue
+                    val pcm = ByteArray(alignedLen)
                     bb.get(pcm)
                     rxOk++
                     // Sample peak amplitude for live diagnostics
                     var i = 0
-                    while (i + 1 < payloadLen) {
+                    while (i + 1 < alignedLen) {
                         val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
                         val a = if (s < 0) -s else s
                         if (a > peakSample) peakSample = a
                         i += 16
                     }
-                    frameQueue.add(AudioFrame(seq, captureNs, pcm))
-                    while (frameQueue.size > 200) {
-                        frameQueue.poll()
+                    val qSize = synchronized(jitterLock) {
+                        if (lastSeqEnqueued >= 0 && seq < lastSeqEnqueued) {
+                            reorderedCount++
+                        }
+                        if (seq > lastSeqEnqueued) {
+                            lastSeqEnqueued = seq
+                        }
+                        jitterBuffer[seq] = AudioFrame(seq, captureNs, pcm)
+                        while (jitterBuffer.size > 240) {
+                            jitterBuffer.pollFirstEntry()
+                        }
+                        jitterBuffer.size
                     }
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastStatsMs > 1200) {
                         val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
                         emitStatus(
-                            "RX: $rxOk pkts | fail: $rxFail | $lvl\nQueue: ${frameQueue.size} | Delay: $targetDelayMs ms",
+                            "RX: $rxOk | fail: $rxFail | lost: $lostCount | reord: $reorderedCount\n$lvl | Q: $qSize | Delay: $targetDelayMs ms",
                             running = true
                         )
                         lastStatsMs = nowMs
@@ -383,43 +409,138 @@ class ReceiverService : Service() {
     }
 
     /**
-     * Playout loop with simple jitter-buffer targeting & automatic drift compensation.
-     * Drops stale frames if buffer exceeds target delay by > 12 ms, or waits briefly if early.
+     * Smooth, sequence-ordered jitter-buffer playout with:
+     * - Out-of-order UDP packet reordering
+     * - Click-free fade-out packet loss concealment (PLC) on single missing frames
+     * - Wide hysteresis before trimming to prevent micro-clicks on hotspot jitter
+     * - Crossfaded splice when catching up after a backlog spike
      */
     private fun startAudioPlayLoop() {
         playJob = scope.launch {
-            var lastLogMs = 0L
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             var prefilling = true
             var prefillStartMs = System.currentTimeMillis()
+            var nextSeq = -1
+            var consecutiveMisses = 0
+            val silenceFrame = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
+            val fadeBuf = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
+            var lastPcm = silenceFrame
+
             while (isActive && isRunning) {
-                val targetFrames = (targetDelayMs / 5).coerceAtLeast(3)
-                val qSize = frameQueue.size
+                val targetFrames = (targetDelayMs / 5).coerceAtLeast(6)
+                val qSize = synchronized(jitterLock) { jitterBuffer.size }
 
                 if (prefilling) {
                     val waitedMs = System.currentTimeMillis() - prefillStartMs
-                    if (qSize < targetFrames && waitedMs < 600L) {
-                        Thread.sleep(5)
+                    if (qSize < targetFrames && waitedMs < 400L) {
+                        Thread.sleep(4)
                         continue
                     }
                     prefilling = false
+                    consecutiveMisses = 0
+                    synchronized(jitterLock) {
+                        nextSeq = jitterBuffer.firstKeyOrNull() ?: -1
+                    }
                 }
 
-                val frame = frameQueue.poll()
-                if (frame == null) {
-                    prefilling = true
-                    prefillStartMs = System.currentTimeMillis()
-                    Thread.sleep(2)
-                    continue
-                }
-
-                if (qSize > targetFrames + 4) {
-                    // Drift/backlog too high: drop one frame to smoothly pull latency back
-                    frameQueue.poll()
-                }
-
+                // Wide hysteresis (+12 frames = 60 ms) so normal Wi-Fi jitter never drops audio
                 val track = audioTrack ?: continue
-                track.write(frame.pcm, 0, frame.pcm.size)
+                var frame: AudioFrame? = null
+                var crossfadeFrom: ByteArray? = null
+
+                synchronized(jitterLock) {
+                    if (nextSeq >= 0) {
+                        frame = jitterBuffer.remove(nextSeq)
+                        // Drop any stale packets behind nextSeq
+                        while (jitterBuffer.isNotEmpty() && jitterBuffer.firstKey() < nextSeq) {
+                            jitterBuffer.pollFirstEntry()
+                        }
+                    }
+                    if (frame == null && jitterBuffer.isNotEmpty()) {
+                        val firstSeq = jitterBuffer.firstKey()
+                        if (firstSeq > nextSeq && (consecutiveMisses >= 2 || jitterBuffer.size >= targetFrames)) {
+                            // Skip forward to next available packet cleanly
+                            val gap = (firstSeq - nextSeq).coerceAtLeast(1)
+                            if (nextSeq >= 0) lostCount += gap
+                            nextSeq = firstSeq
+                            frame = jitterBuffer.pollFirstEntry()?.value
+                            crossfadeFrom = lastPcm
+                        }
+                    }
+                    // Gentle catch-up only if backlog significantly exceeds target
+                    if (jitterBuffer.size > targetFrames + 12) {
+                        val dropped = jitterBuffer.pollFirstEntry()?.value
+                        if (dropped != null) {
+                            crossfadeFrom = dropped.pcm
+                            frame = jitterBuffer.pollFirstEntry()?.value
+                            if (frame != null) {
+                                nextSeq = frame!!.seq
+                            }
+                        }
+                    }
+                }
+
+                val outFrame = frame
+                if (outFrame != null) {
+                    consecutiveMisses = 0
+                    nextSeq = outFrame.seq + 1
+                    val toWrite = if (crossfadeFrom != null &&
+                        crossfadeFrom!!.size == outFrame.pcm.size &&
+                        outFrame.pcm.size >= 192
+                    ) {
+                        crossfadeTail(crossfadeFrom!!, outFrame.pcm, fadeBuf)
+                        fadeBuf
+                    } else {
+                        outFrame.pcm
+                    }
+                    lastPcm = toWrite
+                    track.write(toWrite, 0, toWrite.size)
+                } else {
+                    consecutiveMisses++
+                    if (consecutiveMisses == 1 && lastPcm.size == fadeBuf.size) {
+                        // First missing 5 ms frame: softly attenuate last frame to avoid a click
+                        attenuateFrame(lastPcm, fadeBuf, 0.5f)
+                        track.write(fadeBuf, 0, fadeBuf.size)
+                        lastPcm = fadeBuf
+                    } else if (consecutiveMisses <= 8) {
+                        track.write(silenceFrame, 0, silenceFrame.size)
+                    } else {
+                        // Stream paused or stalled: return to prefill cleanly
+                        prefilling = true
+                        prefillStartMs = System.currentTimeMillis()
+                        Thread.sleep(4)
+                    }
+                }
             }
+        }
+    }
+
+    private fun TreeMap<Int, AudioFrame>.firstKeyOrNull(): Int? =
+        if (isEmpty()) null else firstKey()
+
+    private fun attenuateFrame(src: ByteArray, dst: ByteArray, gain: Float) {
+        var i = 0
+        while (i + 1 < src.size) {
+            val s = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
+            val out = (s * gain).toInt().coerceIn(-32768, 32767)
+            dst[i] = (out and 0xFF).toByte()
+            dst[i + 1] = ((out ushr 8) and 0xFF).toByte()
+            i += 2
+        }
+    }
+
+    private fun crossfadeTail(prev: ByteArray, curr: ByteArray, dst: ByteArray) {
+        System.arraycopy(curr, 0, dst, 0, curr.size)
+        // Crossfade over the first 48 stereo frames (1 ms) for an inaudible splice
+        val fadeSamples = (48 * Protocol.CHANNELS).coerceAtMost(curr.size / 2)
+        for (idx in 0 until fadeSamples) {
+            val off = idx * 2
+            val a = ((prev[off + 1].toInt() shl 8) or (prev[off].toInt() and 0xFF)).toShort().toInt()
+            val b = ((curr[off + 1].toInt() shl 8) or (curr[off].toInt() and 0xFF)).toShort().toInt()
+            val t = idx.toFloat() / fadeSamples.toFloat()
+            val mixed = (a * (1f - t) + b * t).toInt().coerceIn(-32768, 32767)
+            dst[off] = (mixed and 0xFF).toByte()
+            dst[off + 1] = ((mixed ushr 8) and 0xFF).toByte()
         }
     }
 
@@ -429,7 +550,10 @@ class ReceiverService : Service() {
         playJob?.cancel()
         ctrlJob?.cancel()
         discJob?.cancel()
-        frameQueue.clear()
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            lastSeqEnqueued = -1
+        }
         try {
             audioTrack?.stop()
         } catch (_: Exception) {

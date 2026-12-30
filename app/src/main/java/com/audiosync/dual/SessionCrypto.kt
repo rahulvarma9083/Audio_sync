@@ -38,15 +38,15 @@ class SessionCrypto(keyBytes: ByteArray) {
     private val sendCounter = AtomicLong(System.currentTimeMillis() * 1000L)
     private val lastRecvCounter = HashMap<Byte, Long>()
     private val recvLock = Any()
+    private val cipherLocal = ThreadLocal.withInitial { Cipher.getInstance(TRANSFORM) }
 
     /** Encrypts [plaintext] using direction tag [direction]. Returns full wire packet. */
     fun encrypt(direction: Byte, plaintext: ByteArray, offset: Int = 0, length: Int = plaintext.size): ByteArray {
         val counter = sendCounter.incrementAndGet()
         val nonce = buildNonce(direction, counter)
-        val cipher = Cipher.getInstance(TRANSFORM)
+        val cipher = cipherLocal.get()!!
         cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(TAG_BITS, nonce))
-        val aad = byteArrayOf(direction)
-        cipher.updateAAD(aad)
+        cipher.updateAAD(byteArrayOf(direction))
         val ciphertext = cipher.doFinal(plaintext, offset, length)
 
         val out = ByteBuffer.allocate(HEADER_BYTES + ciphertext.size)
@@ -84,7 +84,7 @@ class SessionCrypto(keyBytes: ByteArray) {
 
         return try {
             val nonce = buildNonce(dir, counter)
-            val cipher = Cipher.getInstance(TRANSFORM)
+            val cipher = cipherLocal.get()!!
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_BITS, nonce))
             cipher.updateAAD(byteArrayOf(dir))
             val plaintext = cipher.doFinal(ciphertext)

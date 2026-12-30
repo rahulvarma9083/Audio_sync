@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -172,10 +173,12 @@ class SenderService : Service() {
                 val targetAddr = InetAddress.getByName(peerIp)
                 peerAddress = targetAddr
                 val localBind = DiscoveryHelper.findLocalAddressForPeer(targetAddr)
-                audioSocket = if (localBind != null) {
+                audioSocket = (if (localBind != null) {
                     DatagramSocket(InetSocketAddress(localBind, 0))
                 } else {
                     DatagramSocket()
+                }).apply {
+                    sendBufferSize = 256 * 1024
                 }
                 controlSocket = if (localBind != null) {
                     DatagramSocket(InetSocketAddress(localBind, 0)).apply { soTimeout = 2000 }
@@ -208,7 +211,7 @@ class SenderService : Service() {
                     Protocol.SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 8)
+                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 32)
 
                 audioRecord = AudioRecord.Builder()
                     .setAudioFormat(format)
@@ -237,58 +240,74 @@ class SenderService : Service() {
                 var lastTxStatsMs = System.currentTimeMillis()
 
                 captureJob = launch {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    var filled = 0
                     while (isActive && isRunning) {
-                        val read = rec.read(pcmBuf, 0, pcmBuf.size)
-                        if (read > 0 && !calibrating.get()) {
-                            var i = 0
-                            while (i + 1 < read) {
-                                val s = ((pcmBuf[i + 1].toInt() shl 8) or (pcmBuf[i].toInt() and 0xFF)).toShort().toInt()
-                                val a = if (s < 0) -s else s
-                                if (a > peakSample) peakSample = a
-                                i += 16
-                            }
-                            val captureNs = SystemClock.elapsedRealtimeNanos()
-                            packetBuf.clear()
-                            packetBuf.putInt(Protocol.MAGIC_AUDIO)
-                            packetBuf.putInt(seq++)
-                            packetBuf.putLong(captureNs)
-                            packetBuf.putInt(read)
-                            packetBuf.put(pcmBuf, 0, read)
-                            val target = peerAddress ?: continue
-                            val sock = audioSocket ?: continue
-                            val plainLen = Protocol.AUDIO_HEADER_BYTES + read
-                            val wireBytes = sessionCrypto?.encrypt(
-                                SessionCrypto.DIR_AUDIO_S2R,
-                                packetBuf.array(),
-                                0,
-                                plainLen
-                            ) ?: packetBuf.array().copyOf(plainLen)
-                            val pkt = DatagramPacket(
-                                wireBytes,
-                                wireBytes.size,
-                                target,
-                                Protocol.AUDIO_PORT
+                        val read = rec.read(pcmBuf, filled, pcmBuf.size - filled)
+                        if (read <= 0) continue
+                        if (calibrating.get()) {
+                            filled = 0
+                            continue
+                        }
+                        filled += read
+                        // Always send full 4-byte-aligned stereo 16-bit frames to prevent L/R swap or static
+                        val sendLen = filled - (filled % Protocol.FRAME_BYTES)
+                        if (sendLen < Protocol.PCM_PAYLOAD_BYTES) continue
+
+                        var i = 0
+                        while (i + 1 < sendLen) {
+                            val s = ((pcmBuf[i + 1].toInt() shl 8) or (pcmBuf[i].toInt() and 0xFF)).toShort().toInt()
+                            val a = if (s < 0) -s else s
+                            if (a > peakSample) peakSample = a
+                            i += 16
+                        }
+                        val captureNs = SystemClock.elapsedRealtimeNanos()
+                        packetBuf.clear()
+                        packetBuf.putInt(Protocol.MAGIC_AUDIO)
+                        packetBuf.putInt(seq++)
+                        packetBuf.putLong(captureNs)
+                        packetBuf.putInt(sendLen)
+                        packetBuf.put(pcmBuf, 0, sendLen)
+                        val leftover = filled - sendLen
+                        if (leftover > 0) {
+                            System.arraycopy(pcmBuf, sendLen, pcmBuf, 0, leftover)
+                        }
+                        filled = leftover
+
+                        val target = peerAddress ?: continue
+                        val sock = audioSocket ?: continue
+                        val plainLen = Protocol.AUDIO_HEADER_BYTES + sendLen
+                        val wireBytes = sessionCrypto?.encrypt(
+                            SessionCrypto.DIR_AUDIO_S2R,
+                            packetBuf.array(),
+                            0,
+                            plainLen
+                        ) ?: packetBuf.array().copyOf(plainLen)
+                        val pkt = DatagramPacket(
+                            wireBytes,
+                            wireBytes.size,
+                            target,
+                            Protocol.AUDIO_PORT
+                        )
+                        var sendErr: String? = null
+                        try {
+                            sock.send(pkt)
+                            txPackets++
+                        } catch (e: Exception) {
+                            sendErr = e.message
+                        }
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
+                            val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT (app may block capture)"
+                            val errSuffix = if (sendErr != null) "\nSend err: $sendErr" else ""
+                            emitStatus(
+                                "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms$errSuffix".format(
+                                    clockSync.rttMs, currentDelayMs
+                                ),
+                                running = true
                             )
-                            var sendErr: String? = null
-                            try {
-                                sock.send(pkt)
-                                txPackets++
-                            } catch (e: Exception) {
-                                sendErr = e.message
-                            }
-                            val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
-                                val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT (app may block capture)"
-                                val errSuffix = if (sendErr != null) "\nSend err: $sendErr" else ""
-                                emitStatus(
-                                    "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms$errSuffix".format(
-                                        clockSync.rttMs, currentDelayMs
-                                    ),
-                                    running = true
-                                )
-                                lastTxStatsMs = nowMs
-                                peakSample = 0
-                            }
+                            lastTxStatsMs = nowMs
+                            peakSample = 0
                         }
                     }
                 }
