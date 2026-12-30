@@ -41,4 +41,5 @@ object Protocol {
     const val PREFS_NAME = "audiosync_prefs"
     const val PREF_SAVED_DELAY_MS = "saved_delay_ms"
     const val PREF_LAST_PEER_IP = "last_peer_ip"
+    const val PREF_SESSION_KEY = "session_key_b64"
 }

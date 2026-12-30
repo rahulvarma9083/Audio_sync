@@ -42,6 +42,14 @@ class ReceiverService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var currentQrUri: String? = null
+            private set
+
+        @Volatile
+        var currentLocalIp: String? = null
+            private set
     }
 
     private data class AudioFrame(
@@ -65,6 +73,9 @@ class ReceiverService : Service() {
 
     private val frameQueue = ConcurrentLinkedQueue<AudioFrame>()
     private val clockSync = ClockSyncEstimator()
+
+    @Volatile
+    private var sessionCrypto: SessionCrypto? = null
 
     @Volatile
     private var targetDelayMs: Int = Protocol.DEFAULT_DELAY_MS
@@ -168,8 +179,21 @@ class ReceiverService : Service() {
 
                 audioTrack?.play()
 
-                val myIp = DiscoveryHelper.getLocalIpv4Address() ?: "unknown"
-                emitStatus("Receiver ready at $myIp (delay $targetDelayMs ms)", running = true)
+                val myIp = DiscoveryHelper.getLocalIpv4Address() ?: "0.0.0.0"
+                val keyBytes = SessionCrypto.generateKey()
+                sessionCrypto = SessionCrypto(keyBytes)
+                currentLocalIp = myIp
+                currentQrUri = if (myIp != "0.0.0.0") {
+                    PairingPayload(
+                        ip = myIp,
+                        audioPort = Protocol.AUDIO_PORT,
+                        controlPort = Protocol.CONTROL_PORT,
+                        keyBase64 = SessionCrypto.encodeKey(keyBytes)
+                    ).toUriString()
+                } else {
+                    null
+                }
+                emitStatus("Secure receiver ready at $myIp (scan QR to pair)", running = true)
 
                 startDiscoveryLoop()
                 startControlLoop()
@@ -205,14 +229,32 @@ class ReceiverService : Service() {
 
     private fun startControlLoop() {
         ctrlJob = scope.launch {
-            val buf = ByteArray(128)
+            val buf = ByteArray(192)
             val pkt = DatagramPacket(buf, buf.size)
             while (isActive && isRunning) {
                 val sock = controlSocket ?: break
                 try {
                     sock.receive(pkt)
                     val t2 = ClockSyncEstimator.nowNs()
-                    val bb = ByteBuffer.wrap(pkt.data, 0, pkt.length)
+                    val crypto = sessionCrypto
+                    val payload = if (crypto != null) {
+                        val dec = crypto.decrypt(SessionCrypto.DIR_CTRL_S2R, pkt.data, pkt.length)
+                        if (dec != null) {
+                            dec
+                        } else {
+                            // Allow unencrypted manual-IP fallback ONLY if packet isn't tagged ASE1
+                            if (pkt.length >= 4 && ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC) {
+                                continue
+                            }
+                            pkt.data.copyOf(pkt.length)
+                        }
+                    } else {
+                        pkt.data.copyOf(pkt.length)
+                    }
+                    val wasEncrypted = pkt.length >= 4 &&
+                        ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC
+
+                    val bb = ByteBuffer.wrap(payload)
                     if (bb.remaining() < 5) continue
                     val magic = bb.int
                     if (magic != Protocol.MAGIC_CTRL) continue
@@ -227,8 +269,13 @@ class ReceiverService : Service() {
                                 respBuf.putLong(t1)
                                 respBuf.putLong(t2)
                                 respBuf.putLong(t3)
-                                val bytes = respBuf.array()
-                                sock.send(DatagramPacket(bytes, bytes.size, pkt.address, pkt.port))
+                                val plain = respBuf.array()
+                                val wire = if (wasEncrypted && crypto != null) {
+                                    crypto.encrypt(SessionCrypto.DIR_CTRL_R2S, plain)
+                                } else {
+                                    plain
+                                }
+                                sock.send(DatagramPacket(wire, wire.size, pkt.address, pkt.port))
                             }
                         }
                         Protocol.CTRL_SET_DELAY -> {
@@ -266,14 +313,22 @@ class ReceiverService : Service() {
 
     private fun startAudioRecvLoop() {
         recvJob = scope.launch {
-            val buf = ByteArray(Protocol.AUDIO_PACKET_BYTES + 64)
+            val buf = ByteArray(Protocol.AUDIO_PACKET_BYTES + 128)
             val pkt = DatagramPacket(buf, buf.size)
             while (isActive && isRunning) {
                 val sock = audioSocket ?: break
                 try {
                     sock.receive(pkt)
-                    if (pkt.length < Protocol.AUDIO_HEADER_BYTES) continue
-                    val bb = ByteBuffer.wrap(pkt.data, 0, pkt.length)
+                    val crypto = sessionCrypto
+                    val payload = if (crypto != null && pkt.length >= 4 &&
+                        ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC
+                    ) {
+                        crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length) ?: continue
+                    } else {
+                        pkt.data.copyOf(pkt.length)
+                    }
+                    if (payload.size < Protocol.AUDIO_HEADER_BYTES) continue
+                    val bb = ByteBuffer.wrap(payload)
                     if (bb.int != Protocol.MAGIC_AUDIO) continue
                     val seq = bb.int
                     val captureNs = bb.long
@@ -375,6 +430,9 @@ class ReceiverService : Service() {
             putExtra(SenderService.EXTRA_STATUS_TEXT, text)
             putExtra(SenderService.EXTRA_TARGET_DELAY_MS, targetDelayMs)
             putExtra(SenderService.EXTRA_RUNNING, running)
+            putExtra(SenderService.EXTRA_ENCRYPTED, sessionCrypto != null)
+            currentQrUri?.let { putExtra(SenderService.EXTRA_QR_URI, it) }
+            currentLocalIp?.let { putExtra(SenderService.EXTRA_LOCAL_IP, it) }
         }
         sendBroadcast(intent)
     }

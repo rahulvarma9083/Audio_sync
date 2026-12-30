@@ -46,12 +46,16 @@ class SenderService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_PEER_IP = "peer_ip"
         const val EXTRA_DELAY_MS = "delay_ms"
+        const val EXTRA_SESSION_KEY = "session_key"
 
         const val BROADCAST_STATUS = "com.audiosync.dual.STATUS"
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_RTT_MS = "rtt_ms"
         const val EXTRA_TARGET_DELAY_MS = "target_delay_ms"
         const val EXTRA_RUNNING = "running"
+        const val EXTRA_ENCRYPTED = "encrypted"
+        const val EXTRA_QR_URI = "qr_uri"
+        const val EXTRA_LOCAL_IP = "local_ip"
 
         private const val CHANNEL_ID = "audiosync_sender"
         private const val NOTIF_ID = 1001
@@ -75,6 +79,9 @@ class SenderService : Service() {
 
     private val clockSync = ClockSyncEstimator()
     private val calibrating = AtomicBoolean(false)
+
+    @Volatile
+    private var sessionCrypto: SessionCrypto? = null
 
     @Volatile
     private var holdStatusUntilMs: Long = 0L
@@ -105,6 +112,8 @@ class SenderService : Service() {
                 @Suppress("DEPRECATION")
                 val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 val peerIp = intent.getStringExtra(EXTRA_PEER_IP) ?: return START_NOT_STICKY
+                val keyB64 = intent.getStringExtra(EXTRA_SESSION_KEY)
+                sessionCrypto = keyB64?.let { SessionCrypto.decodeKey(it) }?.let { SessionCrypto(it) }
                 startForegroundWithType("Streaming audio to $peerIp")
                 startSender(resultCode, resultData, peerIp)
             }
@@ -226,10 +235,16 @@ class SenderService : Service() {
                             packetBuf.put(pcmBuf, 0, read)
                             val target = peerAddress ?: continue
                             val sock = audioSocket ?: continue
-                            val bytes = packetBuf.array()
+                            val plainLen = Protocol.AUDIO_HEADER_BYTES + read
+                            val wireBytes = sessionCrypto?.encrypt(
+                                SessionCrypto.DIR_AUDIO_S2R,
+                                packetBuf.array(),
+                                0,
+                                plainLen
+                            ) ?: packetBuf.array().copyOf(plainLen)
                             val pkt = DatagramPacket(
-                                bytes,
-                                Protocol.AUDIO_HEADER_BYTES + read,
+                                wireBytes,
+                                wireBytes.size,
                                 target,
                                 Protocol.AUDIO_PORT
                             )
@@ -250,13 +265,19 @@ class SenderService : Service() {
 
     private fun startControlLoops() {
         controlRecvJob = scope.launch {
-            val buf = ByteArray(64)
+            val buf = ByteArray(192)
             val pkt = DatagramPacket(buf, buf.size)
             while (isActive && isRunning) {
                 val sock = controlSocket ?: break
                 try {
                     sock.receive(pkt)
-                    val bb = ByteBuffer.wrap(pkt.data, 0, pkt.length)
+                    val crypto = sessionCrypto
+                    val payload = if (crypto != null) {
+                        crypto.decrypt(SessionCrypto.DIR_CTRL_R2S, pkt.data, pkt.length) ?: continue
+                    } else {
+                        pkt.data.copyOf(pkt.length)
+                    }
+                    val bb = ByteBuffer.wrap(payload)
                     if (bb.remaining() < 5) continue
                     val magic = bb.int
                     if (magic != Protocol.MAGIC_CTRL) continue
@@ -289,21 +310,26 @@ class SenderService : Service() {
                 val target = peerAddress
                 val sock = controlSocket
                 if (target != null && sock != null) {
-                    ClockSyncEstimator.sendUdpSafe(sock, ClockSyncEstimator.buildPingPacket(target))
+                    sendControlPacket(sock, target, ClockSyncEstimator.buildPingPacket(target).data)
                 }
                 delay(500)
             }
         }
     }
 
+    private fun sendControlPacket(socket: DatagramSocket, target: InetAddress, plain: ByteArray) {
+        val wire = sessionCrypto?.encrypt(SessionCrypto.DIR_CTRL_S2R, plain) ?: plain
+        ClockSyncEstimator.sendUdpSafe(
+            socket,
+            DatagramPacket(wire, wire.size, target, Protocol.CONTROL_PORT)
+        )
+    }
+
     private fun pushDelayToReceiver(delayMs: Int) {
         scope.launch {
             val target = peerAddress ?: return@launch
             val sock = controlSocket ?: return@launch
-            ClockSyncEstimator.sendUdpSafe(
-                sock,
-                ClockSyncEstimator.buildSetDelayPacket(target, delayMs)
-            )
+            sendControlPacket(sock, target, ClockSyncEstimator.buildSetDelayPacket(target, delayMs).data)
             emitStatus("Updated Phone 2 delay to $delayMs ms", running = isRunning)
         }
     }
@@ -318,10 +344,7 @@ class SenderService : Service() {
                 val sock = controlSocket
                 if (target != null && sock != null) {
                     repeat(6) {
-                        ClockSyncEstimator.sendUdpSafe(
-                            sock,
-                            ClockSyncEstimator.buildPingPacket(target)
-                        )
+                        sendControlPacket(sock, target, ClockSyncEstimator.buildPingPacket(target).data)
                         delay(80)
                     }
                 }
@@ -348,9 +371,10 @@ class SenderService : Service() {
                     ) {
                         val triggerSenderNs = ClockSyncEstimator.nowNs() + leadTimeNs
                         val triggerReceiverNs = clockSync.senderToReceiverNs(triggerSenderNs)
-                        ClockSyncEstimator.sendUdpSafe(
+                        sendControlPacket(
                             sock,
-                            ClockSyncEstimator.buildPlayChirpPacket(target, triggerReceiverNs)
+                            target,
+                            ClockSyncEstimator.buildPlayChirpPacket(target, triggerReceiverNs).data
                         )
                         triggerSenderNs
                     }
@@ -367,9 +391,10 @@ class SenderService : Service() {
                     getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE).edit()
                         .putInt(Protocol.PREF_SAVED_DELAY_MS, currentDelayMs).apply()
                     if (target != null && sock != null) {
-                        ClockSyncEstimator.sendUdpSafe(
+                        sendControlPacket(
                             sock,
-                            ClockSyncEstimator.buildSetDelayPacket(target, currentDelayMs)
+                            target,
+                            ClockSyncEstimator.buildSetDelayPacket(target, currentDelayMs).data
                         )
                     }
                 }
@@ -416,6 +441,7 @@ class SenderService : Service() {
             putExtra(EXTRA_RTT_MS, clockSync.rttMs)
             putExtra(EXTRA_TARGET_DELAY_MS, currentDelayMs)
             putExtra(EXTRA_RUNNING, running)
+            putExtra(EXTRA_ENCRYPTED, sessionCrypto != null)
         }
         sendBroadcast(intent)
     }
