@@ -81,6 +81,8 @@ class ReceiverService : Service() {
     private var lostCount: Long = 0L
     @Volatile
     private var lastSeqEnqueued: Int = -1
+    @Volatile
+    private var nextPlaySeq: Int = -1
     private val clockSync = ClockSyncEstimator()
 
     @Volatile
@@ -138,6 +140,7 @@ class ReceiverService : Service() {
         synchronized(jitterLock) {
             jitterBuffer.clear()
             lastSeqEnqueued = -1
+            nextPlaySeq = -1
         }
         reorderedCount = 0L
         lostCount = 0L
@@ -391,15 +394,18 @@ class ReceiverService : Service() {
                         i += 16
                     }
                     val qSize = synchronized(jitterLock) {
-                        if (lastSeqEnqueued >= 0 && seq < lastSeqEnqueued) {
-                            reorderedCount++
-                        }
-                        if (seq > lastSeqEnqueued) {
-                            lastSeqEnqueued = seq
-                        }
-                        jitterBuffer[seq] = AudioFrame(seq, captureNs, pcm)
-                        while (jitterBuffer.size > 240) {
-                            jitterBuffer.pollFirstEntry()
+                        // Deduplicate delayed 2x FEC copies silently (only insert if not yet seen/played)
+                        if (seq >= nextPlaySeq && !jitterBuffer.containsKey(seq)) {
+                            if (lastSeqEnqueued >= 0 && seq < lastSeqEnqueued) {
+                                reorderedCount++
+                            }
+                            if (seq > lastSeqEnqueued) {
+                                lastSeqEnqueued = seq
+                            }
+                            jitterBuffer[seq] = AudioFrame(seq, captureNs, pcm)
+                            while (jitterBuffer.size > 240) {
+                                jitterBuffer.pollFirstEntry()
+                            }
                         }
                         jitterBuffer.size
                     }
@@ -407,7 +413,7 @@ class ReceiverService : Service() {
                     if (nowMs - lastStatsMs > 1200) {
                         val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
                         emitStatus(
-                            "RX: $rxOk | fail: $rxFail | lost: $lostCount | reord: $reorderedCount\n$lvl | Q: $qSize | Delay: $targetDelayMs ms",
+                            "RX $rxOk · lost $lostCount · fail $rxFail\n$lvl · Q $qSize · ${targetDelayMs} ms",
                             running = true
                         )
                         lastStatsMs = nowMs
@@ -451,6 +457,7 @@ class ReceiverService : Service() {
                     consecutiveMisses = 0
                     synchronized(jitterLock) {
                         nextSeq = jitterBuffer.firstKeyOrNull() ?: -1
+                        nextPlaySeq = nextSeq
                     }
                 }
 
@@ -489,12 +496,14 @@ class ReceiverService : Service() {
                             }
                         }
                     }
+                    nextPlaySeq = nextSeq
                 }
 
                 val outFrame = frame
                 if (outFrame != null) {
                     consecutiveMisses = 0
                     nextSeq = outFrame.seq + 1
+                    nextPlaySeq = nextSeq
                     val toWrite = if (crossfadeFrom != null &&
                         crossfadeFrom!!.size == outFrame.pcm.size &&
                         outFrame.pcm.size >= 192
@@ -569,6 +578,7 @@ class ReceiverService : Service() {
         synchronized(jitterLock) {
             jitterBuffer.clear()
             lastSeqEnqueued = -1
+            nextPlaySeq = -1
         }
         try {
             audioTrack?.stop()

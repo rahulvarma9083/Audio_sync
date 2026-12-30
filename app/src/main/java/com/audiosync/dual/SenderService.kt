@@ -246,6 +246,9 @@ class SenderService : Service() {
 
                 val pcmBuf = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
                 val packetBuf = ByteBuffer.allocate(Protocol.AUDIO_PACKET_BYTES)
+                // 1-frame delayed redundancy (re-sends frame N-2, 10 ms later) for zero-loss Wi-Fi PCM
+                var prevPacketBytes: ByteArray? = null
+                var prev2PacketBytes: ByteArray? = null
                 var seq = 0
                 var txPackets = 0L
                 var peakSample = 0
@@ -259,6 +262,8 @@ class SenderService : Service() {
                         if (read <= 0) continue
                         if (calibrating.get()) {
                             filled = 0
+                            prevPacketBytes = null
+                            prev2PacketBytes = null
                             continue
                         }
                         filled += read
@@ -289,31 +294,39 @@ class SenderService : Service() {
                         val target = peerAddress ?: continue
                         val sock = audioSocket ?: continue
                         val plainLen = Protocol.AUDIO_HEADER_BYTES + sendLen
+                        val plainCopy = packetBuf.array().copyOf(plainLen)
                         val wireBytes = sessionCrypto?.encrypt(
                             SessionCrypto.DIR_AUDIO_S2R,
-                            packetBuf.array(),
+                            plainCopy,
                             0,
                             plainLen
-                        ) ?: packetBuf.array().copyOf(plainLen)
-                        val pkt = DatagramPacket(
-                            wireBytes,
-                            wireBytes.size,
-                            target,
-                            Protocol.AUDIO_PORT
-                        )
+                        ) ?: plainCopy
                         var sendErr: String? = null
                         try {
-                            sock.send(pkt)
+                            sock.send(DatagramPacket(wireBytes, wireBytes.size, target, Protocol.AUDIO_PORT))
                             txPackets++
+                            // Send delayed redundant copy of frame N-2 (10 ms ago) to defeat Wi-Fi burst loss
+                            prev2PacketBytes?.let { backup ->
+                                val backupWire = sessionCrypto?.encrypt(
+                                    SessionCrypto.DIR_AUDIO_S2R,
+                                    backup,
+                                    0,
+                                    backup.size
+                                ) ?: backup
+                                sock.send(DatagramPacket(backupWire, backupWire.size, target, Protocol.AUDIO_PORT))
+                            }
                         } catch (e: Exception) {
                             sendErr = e.message
                         }
+                        prev2PacketBytes = prevPacketBytes
+                        prevPacketBytes = plainCopy
+
                         val nowMs = System.currentTimeMillis()
                         if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
-                            val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT (app may block capture)"
-                            val errSuffix = if (sendErr != null) "\nSend err: $sendErr" else ""
+                            val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
+                            val errSuffix = if (sendErr != null) "\nErr: $sendErr" else ""
                             emitStatus(
-                                "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms$errSuffix".format(
+                                "TX $txPackets pkts · 2x FEC · $lvl\nRTT %.1f ms · Offset %d ms$errSuffix".format(
                                     clockSync.rttMs, currentDelayMs
                                 ),
                                 running = true
