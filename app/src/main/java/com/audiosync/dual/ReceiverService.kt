@@ -156,7 +156,7 @@ class ReceiverService : Service() {
                     Protocol.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 8)
+                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 16)
 
                 audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -174,7 +174,7 @@ class ReceiverService : Service() {
                     )
                     .setBufferSizeInBytes(minBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                     .build()
 
                 audioTrack?.play()
@@ -315,15 +315,24 @@ class ReceiverService : Service() {
         recvJob = scope.launch {
             val buf = ByteArray(Protocol.AUDIO_PACKET_BYTES + 128)
             val pkt = DatagramPacket(buf, buf.size)
+            var rxOk = 0L
+            var rxFail = 0L
+            var peakSample = 0
+            var lastStatsMs = System.currentTimeMillis()
             while (isActive && isRunning) {
                 val sock = audioSocket ?: break
                 try {
                     sock.receive(pkt)
                     val crypto = sessionCrypto
-                    val payload = if (crypto != null && pkt.length >= 4 &&
+                    val isEnc = pkt.length >= 4 &&
                         ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC
-                    ) {
-                        crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length) ?: continue
+                    val payload = if (crypto != null && isEnc) {
+                        val dec = crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length)
+                        if (dec == null) {
+                            rxFail++
+                            continue
+                        }
+                        dec
                     } else {
                         pkt.data.copyOf(pkt.length)
                     }
@@ -336,10 +345,28 @@ class ReceiverService : Service() {
                     if (payloadLen <= 0 || bb.remaining() < payloadLen) continue
                     val pcm = ByteArray(payloadLen)
                     bb.get(pcm)
+                    rxOk++
+                    // Sample peak amplitude for live diagnostics
+                    var i = 0
+                    while (i + 1 < payloadLen) {
+                        val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+                        val a = if (s < 0) -s else s
+                        if (a > peakSample) peakSample = a
+                        i += 16
+                    }
                     frameQueue.add(AudioFrame(seq, captureNs, pcm))
-                    // Guard against runaway memory if playback stalls
                     while (frameQueue.size > 200) {
                         frameQueue.poll()
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastStatsMs > 1200) {
+                        val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
+                        emitStatus(
+                            "RX: $rxOk pkts | fail: $rxFail | $lvl\nQueue: ${frameQueue.size} | Delay: $targetDelayMs ms",
+                            running = true
+                        )
+                        lastStatsMs = nowMs
+                        peakSample = 0
                     }
                 } catch (_: Exception) {
                 }
@@ -384,16 +411,6 @@ class ReceiverService : Service() {
 
                 val track = audioTrack ?: continue
                 track.write(frame.pcm, 0, frame.pcm.size)
-
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastLogMs > 1500) {
-                    lastLogMs = nowMs
-                    val estBufMs = frameQueue.size * 5
-                    emitStatus(
-                        "Playing (target %d ms | buffer ~%d ms)".format(targetDelayMs, estBufMs),
-                        running = true
-                    )
-                }
             }
         }
     }

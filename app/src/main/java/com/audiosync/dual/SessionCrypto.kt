@@ -33,7 +33,9 @@ class SessionCrypto(keyBytes: ByteArray) {
     }
 
     private val secretKey = SecretKeySpec(keyBytes, "AES")
-    private val sendCounter = AtomicLong(0L)
+    // Seed with epoch millis * 1000 so reconnecting the Sender with the same QR key
+    // never resets the counter back into Receiver's replay window.
+    private val sendCounter = AtomicLong(System.currentTimeMillis() * 1000L)
     private val lastRecvCounter = HashMap<Byte, Long>()
     private val recvLock = Any()
 

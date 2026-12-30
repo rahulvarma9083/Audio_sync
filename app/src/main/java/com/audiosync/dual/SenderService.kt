@@ -221,11 +221,21 @@ class SenderService : Service() {
                 val pcmBuf = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
                 val packetBuf = ByteBuffer.allocate(Protocol.AUDIO_PACKET_BYTES)
                 var seq = 0
+                var txPackets = 0L
+                var peakSample = 0
+                var lastTxStatsMs = System.currentTimeMillis()
 
                 captureJob = launch {
                     while (isActive && isRunning) {
                         val read = rec.read(pcmBuf, 0, pcmBuf.size)
                         if (read > 0 && !calibrating.get()) {
+                            var i = 0
+                            while (i + 1 < read) {
+                                val s = ((pcmBuf[i + 1].toInt() shl 8) or (pcmBuf[i].toInt() and 0xFF)).toShort().toInt()
+                                val a = if (s < 0) -s else s
+                                if (a > peakSample) peakSample = a
+                                i += 16
+                            }
                             val captureNs = SystemClock.elapsedRealtimeNanos()
                             packetBuf.clear()
                             packetBuf.putInt(Protocol.MAGIC_AUDIO)
@@ -250,7 +260,20 @@ class SenderService : Service() {
                             )
                             try {
                                 sock.send(pkt)
+                                txPackets++
                             } catch (_: Exception) {
+                            }
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
+                                val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT (app may block capture)"
+                                emitStatus(
+                                    "TX: $txPackets pkts | $lvl\nRTT: %.1f ms | Delay: %d ms".format(
+                                        clockSync.rttMs, currentDelayMs
+                                    ),
+                                    running = true
+                                )
+                                lastTxStatsMs = nowMs
+                                peakSample = 0
                             }
                         }
                     }
@@ -289,14 +312,6 @@ class SenderService : Service() {
                                 val t3 = bb.long
                                 val t4 = ClockSyncEstimator.nowNs()
                                 clockSync.recordSample(t1, t2, t3, t4)
-                                if (!calibrating.get() && System.currentTimeMillis() > holdStatusUntilMs) {
-                                    emitStatus(
-                                        "Streaming (RTT %.1f ms | Delay %d ms)".format(
-                                            clockSync.rttMs, currentDelayMs
-                                        ),
-                                        running = true
-                                    )
-                                }
                             }
                         }
                     }
