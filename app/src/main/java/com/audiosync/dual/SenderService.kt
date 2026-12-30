@@ -13,6 +13,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -74,6 +75,7 @@ class SenderService : Service() {
     private var controlSocket: DatagramSocket? = null
     private var peerAddress: InetAddress? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private var captureJob: Job? = null
     private var pingJob: Job? = null
@@ -166,6 +168,16 @@ class SenderService : Service() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioSync::Sender").apply {
             acquire(6 * 60 * 60 * 1000L)
+        }
+        val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+        wifiLock = wm?.createWifiLock(
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "AudioSync::SenderWifi"
+        )?.apply {
+            setReferenceCounted(false)
+            acquire()
         }
 
         scope.launch {
@@ -479,6 +491,8 @@ class SenderService : Service() {
         controlSocket = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
         emitStatus("Sender stopped", running = false)
     }
 

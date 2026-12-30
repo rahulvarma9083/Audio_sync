@@ -278,10 +278,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         binding.btnDelayMinus.setOnClickListener {
-            applyDelay(currentDelayMs - 10)
+            applyDelay(currentDelayMs - 5)
         }
         binding.btnDelayPlus.setOnClickListener {
-            applyDelay(currentDelayMs + 10)
+            applyDelay(currentDelayMs + 5)
         }
     }
 

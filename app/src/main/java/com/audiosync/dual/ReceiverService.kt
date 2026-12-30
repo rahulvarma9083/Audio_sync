@@ -65,6 +65,7 @@ class ReceiverService : Service() {
     private var discoverySocket: DatagramSocket? = null
     private var audioTrack: AudioTrack? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private var recvJob: Job? = null
@@ -146,13 +147,23 @@ class ReceiverService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioSync::Receiver").apply {
             acquire(6 * 60 * 60 * 1000L)
         }
+        val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+        wifiLock = wm?.createWifiLock(
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "AudioSync::ReceiverWifi"
+        )?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
         multicastLock = DiscoveryHelper.acquireMulticastLock(this)
 
         scope.launch {
             try {
                 audioSocket = DatagramSocket(null).apply {
                     reuseAddress = true
-                    receiveBufferSize = 512 * 1024
+                    receiveBufferSize = 1024 * 1024
                     bind(InetSocketAddress("0.0.0.0", Protocol.AUDIO_PORT))
                 }
                 controlSocket = DatagramSocket(null).apply {
@@ -432,8 +443,8 @@ class ReceiverService : Service() {
 
                 if (prefilling) {
                     val waitedMs = System.currentTimeMillis() - prefillStartMs
-                    if (qSize < targetFrames && waitedMs < 400L) {
-                        Thread.sleep(4)
+                    if (qSize < targetFrames && waitedMs < 260L) {
+                        Thread.sleep(3)
                         continue
                     }
                     prefilling = false
@@ -443,7 +454,7 @@ class ReceiverService : Service() {
                     }
                 }
 
-                // Wide hysteresis (+12 frames = 60 ms) so normal Wi-Fi jitter never drops audio
+                // Wide hysteresis (+16 frames = 80 ms) so normal Wi-Fi jitter never drops audio
                 val track = audioTrack ?: continue
                 var frame: AudioFrame? = null
                 var crossfadeFrom: ByteArray? = null
@@ -458,7 +469,7 @@ class ReceiverService : Service() {
                     }
                     if (frame == null && jitterBuffer.isNotEmpty()) {
                         val firstSeq = jitterBuffer.firstKey()
-                        if (firstSeq > nextSeq && (consecutiveMisses >= 2 || jitterBuffer.size >= targetFrames)) {
+                        if (firstSeq > nextSeq && (consecutiveMisses >= 3 || jitterBuffer.size >= targetFrames)) {
                             // Skip forward to next available packet cleanly
                             val gap = (firstSeq - nextSeq).coerceAtLeast(1)
                             if (nextSeq >= 0) lostCount += gap
@@ -468,7 +479,7 @@ class ReceiverService : Service() {
                         }
                     }
                     // Gentle catch-up only if backlog significantly exceeds target
-                    if (jitterBuffer.size > targetFrames + 12) {
+                    if (jitterBuffer.size > targetFrames + 16) {
                         val dropped = jitterBuffer.pollFirstEntry()?.value
                         if (dropped != null) {
                             crossfadeFrom = dropped.pcm
@@ -497,12 +508,17 @@ class ReceiverService : Service() {
                     track.write(toWrite, 0, toWrite.size)
                 } else {
                     consecutiveMisses++
-                    if (consecutiveMisses == 1 && lastPcm.size == fadeBuf.size) {
-                        // First missing 5 ms frame: softly attenuate last frame to avoid a click
-                        attenuateFrame(lastPcm, fadeBuf, 0.5f)
+                    if (consecutiveMisses in 1..3 && lastPcm.size == fadeBuf.size) {
+                        // Smooth exponential decay across 1-3 missing 5 ms frames (virtually inaudible)
+                        val decay = when (consecutiveMisses) {
+                            1 -> 0.82f
+                            2 -> 0.55f
+                            else -> 0.28f
+                        }
+                        attenuateFrame(lastPcm, fadeBuf, decay)
                         track.write(fadeBuf, 0, fadeBuf.size)
                         lastPcm = fadeBuf
-                    } else if (consecutiveMisses <= 8) {
+                    } else if (consecutiveMisses <= 10) {
                         track.write(silenceFrame, 0, silenceFrame.size)
                     } else {
                         // Stream paused or stalled: return to prefill cleanly
@@ -570,6 +586,8 @@ class ReceiverService : Service() {
         multicastLock = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
         emitStatus("Receiver stopped", running = false)
     }
 

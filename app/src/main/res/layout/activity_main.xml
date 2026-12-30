@@ -26,28 +26,35 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
+                <ImageView
+                    android:layout_width="46dp"
+                    android:layout_height="46dp"
+                    android:contentDescription="AudioSync Logo"
+                    android:src="@drawable/ic_audiosync_mark" />
+
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
                     android:layout_weight="1"
                     android:orientation="vertical">
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:letterSpacing="-0.02"
+                        android:letterSpacing="-0.03"
                         android:text="AudioSync"
                         android:textColor="@color/text_primary"
-                        android:textSize="30sp"
+                        android:textSize="26sp"
                         android:textStyle="bold" />
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="Universal Dual-Bud Wireless Relay"
+                        android:layout_marginTop="1dp"
+                        android:text="Lossless Dual-Bud Relay · 48 kHz"
                         android:textColor="@color/text_secondary"
-                        android:textSize="13sp" />
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <!-- Live Status Pill -->
@@ -420,7 +427,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
-                        android:text="80 ms"
+                        android:text="90 ms"
                         android:textColor="@color/accent_teal"
                         android:textSize="22sp"
                         android:textStyle="bold" />
@@ -432,7 +439,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:max="485"
-                    android:progress="65"
+                    android:progress="75"
                     android:progressTint="@color/accent_teal"
                     android:thumbTint="@color/accent_teal" />
 
@@ -446,12 +453,13 @@
                         android:id="@+id/btnDelayMinus"
                         style="?attr/materialButtonOutlinedStyle"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="42dp"
                         android:layout_weight="1"
-                        android:text="-10 ms"
+                        android:text="-5 ms"
                         android:textAllCaps="false"
-                        android:textColor="@color/text_secondary"
+                        android:textColor="@color/text_primary"
                         android:textSize="12sp"
+                        android:textStyle="bold"
                         app:cornerRadius="12dp"
                         app:strokeColor="@color/stroke_subtle" />
 
@@ -459,13 +467,14 @@
                         android:id="@+id/btnDelayPlus"
                         style="?attr/materialButtonOutlinedStyle"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="42dp"
                         android:layout_marginStart="8dp"
                         android:layout_weight="1"
-                        android:text="+10 ms"
+                        android:text="+5 ms"
                         android:textAllCaps="false"
-                        android:textColor="@color/text_secondary"
+                        android:textColor="@color/text_primary"
                         android:textSize="12sp"
+                        android:textStyle="bold"
                         app:cornerRadius="12dp"
                         app:strokeColor="@color/stroke_subtle" />
                 </LinearLayout>
@@ -492,9 +501,9 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:letterSpacing="0.08"
-                    android:text="LIVE STATUS"
-                    android:textColor="@color/text_muted"
+                    android:letterSpacing="0.1"
+                    android:text="LIVE TELEMETRY"
+                    android:textColor="@color/accent_teal"
                     android:textSize="10sp"
                     android:textStyle="bold" />
 
@@ -502,12 +511,14 @@
                     android:id="@+id/tvStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_console_surface"
                     android:fontFamily="monospace"
-                    android:lineSpacingExtra="3dp"
+                    android:lineSpacingExtra="4dp"
+                    android:padding="12dp"
                     android:text="Idle. Pair both phones via QR code or same Wi-Fi/hotspot."
                     android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

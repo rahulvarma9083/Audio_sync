@@ -35,7 +35,7 @@ object Protocol {
     const val CTRL_CHIRP_ACK: Byte = 5    // Receiver -> Sender (playedAtReceiverTimeNs: Long)
 
     // Default buffer/delay settings
-    const val DEFAULT_DELAY_MS = 80
+    const val DEFAULT_DELAY_MS = 90
     const val MIN_DELAY_MS = 15
     const val MAX_DELAY_MS = 500
     const val PREFS_NAME = "audiosync_prefs"
