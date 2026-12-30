@@ -23,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.abs
@@ -125,12 +126,19 @@ class ReceiverService : Service() {
 
         scope.launch {
             try {
-                audioSocket = DatagramSocket(Protocol.AUDIO_PORT).apply {
+                audioSocket = DatagramSocket(null).apply {
+                    reuseAddress = true
                     receiveBufferSize = 256 * 1024
+                    bind(InetSocketAddress("0.0.0.0", Protocol.AUDIO_PORT))
                 }
-                controlSocket = DatagramSocket(Protocol.CONTROL_PORT)
-                discoverySocket = DatagramSocket(Protocol.DISCOVERY_PORT).apply {
+                controlSocket = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress("0.0.0.0", Protocol.CONTROL_PORT))
+                }
+                discoverySocket = DatagramSocket(null).apply {
+                    reuseAddress = true
                     broadcast = true
+                    bind(InetSocketAddress("0.0.0.0", Protocol.DISCOVERY_PORT))
                 }
 
                 val minBuf = AudioTrack.getMinBufferSize(
