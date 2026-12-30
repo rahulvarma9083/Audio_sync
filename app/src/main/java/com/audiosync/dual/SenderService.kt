@@ -1,0 +1,447 @@
+package com.audiosync.dual
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+class SenderService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.audiosync.dual.sender.START"
+        const val ACTION_STOP = "com.audiosync.dual.sender.STOP"
+        const val ACTION_SET_DELAY = "com.audiosync.dual.sender.SET_DELAY"
+        const val ACTION_CALIBRATE = "com.audiosync.dual.sender.CALIBRATE"
+
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_PEER_IP = "peer_ip"
+        const val EXTRA_DELAY_MS = "delay_ms"
+
+        const val BROADCAST_STATUS = "com.audiosync.dual.STATUS"
+        const val EXTRA_STATUS_TEXT = "status_text"
+        const val EXTRA_RTT_MS = "rtt_ms"
+        const val EXTRA_TARGET_DELAY_MS = "target_delay_ms"
+        const val EXTRA_RUNNING = "running"
+
+        private const val CHANNEL_ID = "audiosync_sender"
+        private const val NOTIF_ID = 1001
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var mediaProjection: MediaProjection? = null
+    private var audioRecord: AudioRecord? = null
+    private var audioSocket: DatagramSocket? = null
+    private var controlSocket: DatagramSocket? = null
+    private var peerAddress: InetAddress? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private var captureJob: Job? = null
+    private var pingJob: Job? = null
+    private var controlRecvJob: Job? = null
+
+    private val clockSync = ClockSyncEstimator()
+    private val calibrating = AtomicBoolean(false)
+
+    @Volatile
+    private var holdStatusUntilMs: Long = 0L
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            stopSender()
+            stopSelf()
+        }
+    }
+
+    @Volatile
+    private var currentDelayMs: Int = Protocol.DEFAULT_DELAY_MS
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        val prefs = getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE)
+        currentDelayMs = prefs.getInt(Protocol.PREF_SAVED_DELAY_MS, Protocol.DEFAULT_DELAY_MS)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+                @Suppress("DEPRECATION")
+                val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                val peerIp = intent.getStringExtra(EXTRA_PEER_IP) ?: return START_NOT_STICKY
+                startForegroundWithType("Streaming audio to $peerIp")
+                startSender(resultCode, resultData, peerIp)
+            }
+            ACTION_SET_DELAY -> {
+                val delayMs = intent.getIntExtra(EXTRA_DELAY_MS, currentDelayMs)
+                    .coerceIn(Protocol.MIN_DELAY_MS, Protocol.MAX_DELAY_MS)
+                currentDelayMs = delayMs
+                getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putInt(Protocol.PREF_SAVED_DELAY_MS, delayMs).apply()
+                pushDelayToReceiver(delayMs)
+            }
+            ACTION_CALIBRATE -> {
+                runAutoCalibration()
+            }
+            ACTION_STOP -> {
+                stopSender()
+                stopSelf()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundWithType(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIF_ID,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startSender(resultCode: Int, resultData: Intent?, peerIp: String) {
+        stopSender()
+        if (resultData == null) {
+            emitStatus("Missing screen-capture permission", running = false)
+            stopSelf()
+            return
+        }
+
+        isRunning = true
+        clockSync.reset()
+
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioSync::Sender").apply {
+            acquire(6 * 60 * 60 * 1000L)
+        }
+
+        scope.launch {
+            try {
+                peerAddress = InetAddress.getByName(peerIp)
+                audioSocket = DatagramSocket()
+                controlSocket = DatagramSocket().apply { soTimeout = 2000 }
+
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                mediaProjection = mpm.getMediaProjection(resultCode, resultData)
+                val mp = mediaProjection ?: run {
+                    emitStatus("Failed to obtain MediaProjection", running = false)
+                    stopSelf()
+                    return@launch
+                }
+                mp.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+
+                val config = AudioPlaybackCaptureConfiguration.Builder(mp)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
+
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(Protocol.SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build()
+
+                val minBuf = AudioRecord.getMinBufferSize(
+                    Protocol.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(Protocol.PCM_PAYLOAD_BYTES * 8)
+
+                audioRecord = AudioRecord.Builder()
+                    .setAudioFormat(format)
+                    .setAudioPlaybackCaptureConfig(config)
+                    .setBufferSizeInBytes(minBuf)
+                    .build()
+
+                val rec = audioRecord ?: return@launch
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    emitStatus("AudioPlaybackCapture init failed", running = false)
+                    stopSelf()
+                    return@launch
+                }
+
+                startControlLoops()
+                pushDelayToReceiver(currentDelayMs)
+
+                rec.startRecording()
+                emitStatus("Streaming to $peerIp (delay ${currentDelayMs} ms)", running = true)
+
+                val pcmBuf = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
+                val packetBuf = ByteBuffer.allocate(Protocol.AUDIO_PACKET_BYTES)
+                var seq = 0
+
+                captureJob = launch {
+                    while (isActive && isRunning) {
+                        val read = rec.read(pcmBuf, 0, pcmBuf.size)
+                        if (read > 0 && !calibrating.get()) {
+                            val captureNs = SystemClock.elapsedRealtimeNanos()
+                            packetBuf.clear()
+                            packetBuf.putInt(Protocol.MAGIC_AUDIO)
+                            packetBuf.putInt(seq++)
+                            packetBuf.putLong(captureNs)
+                            packetBuf.putInt(read)
+                            packetBuf.put(pcmBuf, 0, read)
+                            val target = peerAddress ?: continue
+                            val sock = audioSocket ?: continue
+                            val bytes = packetBuf.array()
+                            val pkt = DatagramPacket(
+                                bytes,
+                                Protocol.AUDIO_HEADER_BYTES + read,
+                                target,
+                                Protocol.AUDIO_PORT
+                            )
+                            try {
+                                sock.send(pkt)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                emitStatus("Sender error: ${e.message}", running = false)
+                stopSender()
+                stopSelf()
+            }
+        }
+    }
+
+    private fun startControlLoops() {
+        controlRecvJob = scope.launch {
+            val buf = ByteArray(64)
+            val pkt = DatagramPacket(buf, buf.size)
+            while (isActive && isRunning) {
+                val sock = controlSocket ?: break
+                try {
+                    sock.receive(pkt)
+                    val bb = ByteBuffer.wrap(pkt.data, 0, pkt.length)
+                    if (bb.remaining() < 5) continue
+                    val magic = bb.int
+                    if (magic != Protocol.MAGIC_CTRL) continue
+                    when (bb.get()) {
+                        Protocol.CTRL_PONG -> {
+                            if (bb.remaining() >= 24) {
+                                val t1 = bb.long
+                                val t2 = bb.long
+                                val t3 = bb.long
+                                val t4 = ClockSyncEstimator.nowNs()
+                                clockSync.recordSample(t1, t2, t3, t4)
+                                if (!calibrating.get() && System.currentTimeMillis() > holdStatusUntilMs) {
+                                    emitStatus(
+                                        "Streaming (RTT %.1f ms | Delay %d ms)".format(
+                                            clockSync.rttMs, currentDelayMs
+                                        ),
+                                        running = true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        pingJob = scope.launch {
+            while (isActive && isRunning) {
+                val target = peerAddress
+                val sock = controlSocket
+                if (target != null && sock != null) {
+                    ClockSyncEstimator.sendUdpSafe(sock, ClockSyncEstimator.buildPingPacket(target))
+                }
+                delay(500)
+            }
+        }
+    }
+
+    private fun pushDelayToReceiver(delayMs: Int) {
+        scope.launch {
+            val target = peerAddress ?: return@launch
+            val sock = controlSocket ?: return@launch
+            ClockSyncEstimator.sendUdpSafe(
+                sock,
+                ClockSyncEstimator.buildSetDelayPacket(target, delayMs)
+            )
+            emitStatus("Updated Phone 2 delay to $delayMs ms", running = isRunning)
+        }
+    }
+
+    private fun runAutoCalibration() {
+        if (!calibrating.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                emitStatus("Calibrating Earbud A (hold both buds near mic)...", running = isRunning)
+                // Make sure clock sync has fresh samples
+                val target = peerAddress
+                val sock = controlSocket
+                if (target != null && sock != null) {
+                    repeat(6) {
+                        ClockSyncEstimator.sendUdpSafe(
+                            sock,
+                            ClockSyncEstimator.buildPingPacket(target)
+                        )
+                        delay(80)
+                    }
+                }
+
+                // Step 1: Measure Earbud A (local on Phone 1)
+                val measA = AcousticCalibrator.recordAndMeasureChirp(
+                    recordMs = 950,
+                    leadInMs = 100
+                ) {
+                    val triggerNs = ClockSyncEstimator.nowNs()
+                    scope.launch { AcousticCalibrator.playChirpBlocking() }
+                    triggerNs
+                }
+
+                delay(350)
+
+                // Step 2: Measure Earbud B (remote on Phone 2 via synced clock)
+                emitStatus("Calibrating Earbud B (remote)...", running = isRunning)
+                val measB = if (target != null && sock != null && clockSync.hasSync) {
+                    val leadTimeNs = 120_000_000L // schedule chirp 120 ms ahead
+                    AcousticCalibrator.recordAndMeasureChirp(
+                        recordMs = 1100,
+                        leadInMs = 100
+                    ) {
+                        val triggerSenderNs = ClockSyncEstimator.nowNs() + leadTimeNs
+                        val triggerReceiverNs = clockSync.senderToReceiverNs(triggerSenderNs)
+                        ClockSyncEstimator.sendUdpSafe(
+                            sock,
+                            ClockSyncEstimator.buildPlayChirpPacket(target, triggerReceiverNs)
+                        )
+                        triggerSenderNs
+                    }
+                } else {
+                    AcousticCalibrator.MeasurementResult(
+                        0.0, 0.0, false,
+                        "No clock sync with Phone 2 yet. Wait 2 seconds and retry."
+                    )
+                }
+
+                val result = AcousticCalibrator.computeCalibration(measA, measB, clockSync.rttMs)
+                if (result.ok) {
+                    currentDelayMs = result.targetDelayMs
+                    getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE).edit()
+                        .putInt(Protocol.PREF_SAVED_DELAY_MS, currentDelayMs).apply()
+                    if (target != null && sock != null) {
+                        ClockSyncEstimator.sendUdpSafe(
+                            sock,
+                            ClockSyncEstimator.buildSetDelayPacket(target, currentDelayMs)
+                        )
+                    }
+                }
+                holdStatusUntilMs = System.currentTimeMillis() + 12_000L
+                emitStatus(result.summary, running = isRunning)
+            } catch (e: Exception) {
+                emitStatus("Calibration failed: ${e.message}", running = isRunning)
+            } finally {
+                calibrating.set(false)
+            }
+        }
+    }
+
+    private fun stopSender() {
+        isRunning = false
+        captureJob?.cancel()
+        pingJob?.cancel()
+        controlRecvJob?.cancel()
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        audioRecord?.release()
+        audioRecord = null
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+        } catch (_: Exception) {
+        }
+        mediaProjection?.stop()
+        mediaProjection = null
+        audioSocket?.close()
+        audioSocket = null
+        controlSocket?.close()
+        controlSocket = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        emitStatus("Sender stopped", running = false)
+    }
+
+    private fun emitStatus(text: String, running: Boolean) {
+        val intent = Intent(BROADCAST_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATUS_TEXT, text)
+            putExtra(EXTRA_RTT_MS, clockSync.rttMs)
+            putExtra(EXTRA_TARGET_DELAY_MS, currentDelayMs)
+            putExtra(EXTRA_RUNNING, running)
+        }
+        sendBroadcast(intent)
+    }
+
+    private fun createNotificationChannel() {
+        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "AudioSync Sender",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        mgr.createNotificationChannel(ch)
+    }
+
+    private fun buildNotification(text: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AudioSync Sender Active")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+        stopSender()
+        scope.cancel()
+        super.onDestroy()
+    }
+}
