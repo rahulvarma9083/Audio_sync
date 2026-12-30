@@ -330,6 +330,14 @@ class ReceiverService : Service() {
                         val dec = crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length)
                         if (dec == null) {
                             rxFail++
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastStatsMs > 1200) {
+                                emitStatus(
+                                    "RX: $rxOk pkts | fail: $rxFail (re-scan QR?)\nQueue: ${frameQueue.size} | Delay: $targetDelayMs ms",
+                                    running = true
+                                )
+                                lastStatsMs = nowMs
+                            }
                             continue
                         }
                         dec

@@ -181,6 +181,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnDiscover.setOnClickListener {
+            if (!hasLocalNetworkPermission()) {
+                requestLocalNetworkPermission()
+                binding.tvStatus.text = "Grant Local Network permission and tap Find again."
+                return@setOnClickListener
+            }
             binding.tvStatus.text = "Scanning Wi-Fi / hotspot subnet for Phone 2..."
             val lock = DiscoveryHelper.acquireMulticastLock(this)
             uiScope.launch {
@@ -242,6 +247,11 @@ class MainActivity : AppCompatActivity() {
                 binding.tvQrHint.text = "Tap Start Receiving to generate a fresh encrypted QR code"
                 updateStateBadge(false)
             } else {
+                if (!hasLocalNetworkPermission()) {
+                    requestLocalNetworkPermission()
+                    binding.tvStatus.text = "Grant Local Network permission and tap Start Receiving again."
+                    return@setOnClickListener
+                }
                 ContextCompat.startForegroundService(
                     this,
                     Intent(this, ReceiverService::class.java).apply {
@@ -276,6 +286,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchSenderCapture() {
+        if (!hasLocalNetworkPermission()) {
+            requestLocalNetworkPermission()
+            binding.tvStatus.text = "Grant Local Network permission and tap Start Streaming again."
+            return
+        }
         if (!hasRecordPermission()) {
             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             binding.tvStatus.text =
@@ -363,10 +378,26 @@ class MainActivity : AppCompatActivity() {
             this, Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
 
+    private fun hasLocalNetworkPermission(): Boolean =
+        Build.VERSION.SDK_INT < 37 ||
+            ContextCompat.checkSelfPermission(
+                this,
+                "android.permission.ACCESS_LOCAL_NETWORK"
+            ) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestLocalNetworkPermission() {
+        if (Build.VERSION.SDK_INT >= 37) {
+            permissionLauncher.launch(arrayOf("android.permission.ACCESS_LOCAL_NETWORK"))
+        }
+    }
+
     private fun requestNeededPermissions() {
         val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= 37) {
+            list.add("android.permission.ACCESS_LOCAL_NETWORK")
         }
         val missing = list.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
