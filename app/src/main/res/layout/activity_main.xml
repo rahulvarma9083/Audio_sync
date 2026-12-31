@@ -501,4 +501,45 @@
 
         </LinearLayout>
     </ScrollView>
+
+    <!-- Sleek Animated Launch Splash Overlay (fades smoothly into Liquid Glass UI) -->
+    <FrameLayout
+        android:id="@+id/splashOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#050507"
+        android:clickable="true"
+        android:focusable="true">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivSplashLogo"
+                android:layout_width="86dp"
+                android:layout_height="86dp"
+                android:alpha="0"
+                android:contentDescription="AudioSync"
+                android:scaleX="0.72"
+                android:scaleY="0.72"
+                android:src="@drawable/ic_audiosync_mark" />
+
+            <TextView
+                android:id="@+id/tvSplashTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:alpha="0"
+                android:letterSpacing="-0.03"
+                android:text="AudioSync"
+                android:textColor="#FFFFFF"
+                android:textSize="26sp"
+                android:textStyle="bold"
+                android:translationY="12dp" />
+        </LinearLayout>
+    </FrameLayout>
 </FrameLayout>

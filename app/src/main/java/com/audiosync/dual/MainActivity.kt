@@ -14,7 +14,11 @@ import android.graphics.Shader
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.SeekBar
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -203,6 +207,8 @@ class MainActivity : AppCompatActivity() {
         updateSecurityBadge(encrypted = pairedSessionKey != null)
         refreshLocalIp()
         requestNeededPermissions()
+        attachPressAnimations()
+        playSplashAnimation()
         checkForAppUpdate()
 
         val selectTab: (Int) -> Unit = { selected ->
@@ -560,6 +566,108 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onStop()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachPressAnimations() {
+        val springViews = listOf(
+            binding.btnScanQr,
+            binding.btnStartSender,
+            binding.btnAutoCalibrate,
+            binding.btnStartReceiver,
+            binding.btnStartIphone,
+            binding.btnDelayMinus,
+            binding.btnDelayPlus,
+            binding.btnDiscover,
+            binding.btnModeSender,
+            binding.btnModeReceiver,
+            binding.btnModeIphone,
+            binding.tvManualToggle
+        )
+        for (v in springViews) {
+            v.setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        view.animate().cancel()
+                        view.animate()
+                            .scaleX(0.94f)
+                            .scaleY(0.94f)
+                            .alpha(0.86f)
+                            .setDuration(90L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        view.animate().cancel()
+                        view.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .alpha(1f)
+                            .setDuration(220L)
+                            .setInterpolator(OvershootInterpolator(2.2f))
+                            .start()
+                    }
+                }
+                false // Allow normal click handling
+            }
+        }
+    }
+
+    private fun playSplashAnimation() {
+        binding.rootContent.alpha = 0f
+        binding.rootContent.translationY = 18f
+
+        binding.ivSplashLogo.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(420L)
+            .setInterpolator(OvershootInterpolator(1.6f))
+            .withEndAction {
+                binding.ivSplashLogo.animate()
+                    .scaleX(1.06f)
+                    .scaleY(1.06f)
+                    .setDuration(180L)
+                    .withEndAction {
+                        binding.ivSplashLogo.animate()
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .setDuration(160L)
+                            .start()
+                    }
+                    .start()
+            }
+            .start()
+
+        binding.tvSplashTitle.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay(160L)
+            .setDuration(360L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        binding.splashOverlay.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            binding.splashOverlay.animate()
+                .alpha(0f)
+                .scaleX(1.04f)
+                .scaleY(1.04f)
+                .setDuration(300L)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction {
+                    binding.splashOverlay.visibility = View.GONE
+                }
+                .start()
+
+            binding.rootContent.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(360L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }, 920L)
     }
 
     private fun checkForAppUpdate() {
