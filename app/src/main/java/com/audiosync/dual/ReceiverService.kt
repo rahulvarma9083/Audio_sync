@@ -365,11 +365,7 @@ class ReceiverService : Service() {
                         rxFail++
                         val nowMs = System.currentTimeMillis()
                         if (nowMs - lastStatsMs > 1200) {
-                            val qSize = synchronized(jitterLock) { jitterBuffer.size }
-                            emitStatus(
-                                "RX $rxOk · fail $rxFail (re-scan QR)\nQ $qSize · ${targetDelayMs} ms",
-                                running = true
-                            )
+                            emitStatus("Re-scan QR code to connect", running = true)
                             lastStatsMs = nowMs
                         }
                         continue
@@ -457,11 +453,8 @@ class ReceiverService : Service() {
                     }
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastStatsMs > 1200) {
-                        val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
-                        emitStatus(
-                            "RX $rxOk · fec $fecRecoveredCount · arq $nackSentCount · lost $lostCount\n$lvl · Q $qSize · ${targetDelayMs} ms",
-                            running = true
-                        )
+                        val status = if (peakSample > 200) "Playing in sync" else "Connected · Waiting for audio"
+                        emitStatus(status, running = true)
                         lastStatsMs = nowMs
                         peakSample = 0
                     }

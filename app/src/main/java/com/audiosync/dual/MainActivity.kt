@@ -165,6 +165,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.tvManualToggle.setOnClickListener {
+            val showing = binding.rowManualIp.visibility == View.VISIBLE
+            binding.rowManualIp.visibility = if (showing) View.GONE else View.VISIBLE
+            binding.tvManualToggle.text = if (showing) "Use IP instead" else "Hide IP"
+        }
+
         binding.btnScanQr.setOnClickListener {
             if (!hasCameraPermission()) {
                 permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
@@ -313,7 +319,7 @@ class MainActivity : AppCompatActivity() {
             }
             binding.ivQrCode.setImageBitmap(bmp)
             binding.qrContainer.visibility = View.VISIBLE
-            binding.tvQrHint.text = "One-time AES-128-GCM key ready · Scan from Phone 1"
+            binding.tvQrHint.text = "Scan from Phone 1"
         }
     }
 
@@ -349,17 +355,18 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (running) R.color.accent_teal else R.color.text_secondary)
         )
         binding.dotState.alpha = if (running) 1.0f else 0.35f
+        binding.pulseVisualizer.isLive = running
     }
 
     private fun updateSecurityBadge(encrypted: Boolean) {
         if (encrypted) {
             binding.tvSecurityBadge.setBackgroundResource(R.drawable.bg_badge_secure)
             binding.tvSecurityBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
-            binding.tvSecurityBadge.text = "ENCRYPTED · AES-128-GCM"
+            binding.tvSecurityBadge.text = "Encrypted"
         } else {
             binding.tvSecurityBadge.setBackgroundResource(R.drawable.bg_badge_neutral)
-            binding.tvSecurityBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
-            binding.tvSecurityBadge.text = "UNENCRYPTED · Scan QR for AES-128-GCM"
+            binding.tvSecurityBadge.setTextColor(ContextCompat.getColor(this, R.color.text_muted))
+            binding.tvSecurityBadge.text = "Not paired"
         }
     }
 

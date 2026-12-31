@@ -341,14 +341,12 @@ class SenderService : Service() {
 
                         val nowMs = System.currentTimeMillis()
                         if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
-                            val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
-                            val errSuffix = if (sendErr != null) "\nErr: $sendErr" else ""
-                            emitStatus(
-                                "TX $txPackets · FEC+ARQ · nack $nackServedCount · $lvl\nRTT %.1f ms · Offset %d ms$errSuffix".format(
-                                    clockSync.rttMs, currentDelayMs
-                                ),
-                                running = true
-                            )
+                            val status = when {
+                                sendErr != null -> "Connection error"
+                                peakSample > 200 -> "Streaming · %.0f ms RTT".format(clockSync.rttMs)
+                                else -> "Connected · Play media audio"
+                            }
+                            emitStatus(status, running = true)
                             lastTxStatsMs = nowMs
                             peakSample = 0
                         }
