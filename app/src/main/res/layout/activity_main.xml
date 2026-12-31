@@ -176,7 +176,7 @@
                 android:background="@drawable/bg_gradient_cta"
                 android:text="Scan QR to Connect"
                 android:textAllCaps="false"
-                android:textColor="@color/white"
+                android:textColor="@color/black"
                 android:textSize="15sp"
                 android:textStyle="bold"
                 app:backgroundTint="@null"
@@ -198,9 +198,9 @@
                     android:textColor="@color/white"
                     android:textSize="14sp"
                     android:textStyle="bold"
-                    app:backgroundTint="@color/surface_elevated"
+                    app:backgroundTint="#1F1F24"
                     app:cornerRadius="24dp"
-                    app:strokeColor="@color/accent_teal"
+                    app:strokeColor="@color/stroke_subtle"
                     app:strokeWidth="1dp" />
 
                 <com.google.android.material.button.MaterialButton
@@ -212,7 +212,7 @@
                     android:layout_weight="1"
                     android:text="Auto-Sync"
                     android:textAllCaps="false"
-                    android:textColor="@color/accent_blue"
+                    android:textColor="@color/white"
                     android:textSize="14sp"
                     android:textStyle="bold"
                     app:cornerRadius="24dp"
@@ -333,7 +333,7 @@
                 android:background="@drawable/bg_gradient_cta"
                 android:text="Start Receiving"
                 android:textAllCaps="false"
-                android:textColor="@color/white"
+                android:textColor="@color/black"
                 android:textSize="15sp"
                 android:textStyle="bold"
                 app:backgroundTint="@null"
@@ -404,7 +404,7 @@
                 android:background="@drawable/bg_gradient_cta"
                 android:text="Start iPhone Share"
                 android:textAllCaps="false"
-                android:textColor="@color/white"
+                android:textColor="@color/black"
                 android:textSize="15sp"
                 android:textStyle="bold"
                 app:backgroundTint="@null"
@@ -493,7 +493,7 @@
                 android:layout_marginTop="12dp"
                 android:max="485"
                 android:progress="75"
-                android:progressTint="@color/accent_pink"
+                android:progressTint="@color/white"
                 android:thumbTint="@color/white" />
         </LinearLayout>
 

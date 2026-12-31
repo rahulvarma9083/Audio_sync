@@ -328,40 +328,40 @@ class WebAudioServer(
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
   body{
     min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
-    background:radial-gradient(circle at 50% 25%, #23164a 0%, #0d0a1a 52%, #07050d 100%);
+    background:linear-gradient(180deg,#16161a 0%,#09090b 55%,#000 100%);
     color:#fff;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif;padding:28px;
   }
   .orb{
-    width:170px;height:170px;border-radius:50%;display:flex;align-items:center;justify-content:center;
-    background:radial-gradient(circle, rgba(139,92,246,.35) 0%, rgba(236,72,153,.14) 55%, transparent 75%);
-    box-shadow:0 0 60px rgba(139,92,246,.28);margin-bottom:26px;transition:transform .25s ease;
+    width:176px;height:176px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+    background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);
+    backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+    box-shadow:0 0 60px rgba(255,255,255,.06);margin-bottom:28px;transition:transform .25s ease;
   }
-  .orb.live{animation:pulse 1.5s ease-in-out infinite}
-  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
-  .bars{display:flex;align-items:center;gap:6px;height:52px}
-  .bar{width:6px;border-radius:4px;background:#fff;height:18px;transition:height .15s ease}
-  .bar:nth-child(3){background:linear-gradient(180deg,#38bdf8,#ec4899);height:42px}
-  .orb.live .bar{animation:wave .9s ease-in-out infinite alternate}
-  .orb.live .bar:nth-child(2){animation-delay:.15s}
-  .orb.live .bar:nth-child(3){animation-delay:.3s}
-  .orb.live .bar:nth-child(4){animation-delay:.15s}
+  .orb.live{animation:pulse 1.6s ease-in-out infinite;border-color:rgba(255,255,255,.32)}
+  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.05)}}
+  .bars{display:flex;align-items:center;gap:7px;height:52px}
+  .bar{width:6px;border-radius:4px;background:#fff;height:18px;transition:height .15s ease;opacity:.9}
+  .bar:nth-child(3){height:42px;background:#fa2d48}
+  .orb.live .bar{animation:wave .85s ease-in-out infinite alternate}
+  .orb.live .bar:nth-child(2){animation-delay:.14s}
+  .orb.live .bar:nth-child(3){animation-delay:.28s}
+  .orb.live .bar:nth-child(4){animation-delay:.14s}
   @keyframes wave{from{height:12px}to{height:48px}}
-  h1{font-size:26px;letter-spacing:-.03em;margin-bottom:6px}
-  .status{color:#b4acd4;font-size:14px;margin-bottom:28px;text-align:center}
+  h1{font-size:26px;letter-spacing:-.03em;margin-bottom:6px;font-weight:700}
+  .status{color:#a1a1aa;font-size:14px;margin-bottom:30px;text-align:center}
   .btn{
-    width:100%;max-width:290px;height:58px;border:none;border-radius:29px;
-    background:linear-gradient(135deg,#8b5cf6 0%,#ec4899 100%);
-    color:#fff;font-size:17px;font-weight:700;letter-spacing:-.01em;
-    box-shadow:0 10px 30px rgba(236,72,153,.35);cursor:pointer;
+    width:100%;max-width:290px;height:56px;border:none;border-radius:28px;
+    background:#fff;color:#000;font-size:16px;font-weight:700;letter-spacing:-.01em;cursor:pointer;
   }
-  .btn.stop{background:#1b1630;border:1px solid #352b58;box-shadow:none}
+  .btn.stop{background:rgba(255,255,255,.10);color:#fff;border:1px solid rgba(255,255,255,.18)}
   .sync{
-    margin-top:24px;display:flex;align-items:center;gap:14px;
-    background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);
-    padding:8px 14px;border-radius:22px;font-size:13px;color:#cfc9e8;
+    margin-top:22px;display:flex;align-items:center;gap:14px;
+    background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);
+    padding:8px 14px;border-radius:24px;font-size:13px;color:#e4e4e7;
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
   }
   .mini{
-    width:32px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.14);
+    width:32px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.16);
     background:transparent;color:#fff;font-size:16px;cursor:pointer;
   }
 </style>

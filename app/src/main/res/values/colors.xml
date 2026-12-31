@@ -1,20 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_dark">#08070E</color>
-    <color name="surface_dark">#131122</color>
-    <color name="surface_elevated">#1C1833</color>
-    <color name="stroke_subtle">#2A2447</color>
-    <color name="accent_teal">#8B5CF6</color>
-    <color name="accent_teal_dark">#6D28D9</color>
-    <color name="accent_pink">#EC4899</color>
-    <color name="accent_blue">#38BDF8</color>
-    <color name="accent_green">#38BDF8</color>
-    <color name="accent_green_bg">#11203A</color>
-    <color name="accent_amber">#F59E0B</color>
-    <color name="accent_amber_bg">#2A1F0E</color>
-    <color name="accent_red">#FB7185</color>
+    <color name="bg_dark">#000000</color>
+    <color name="surface_dark">#121214</color>
+    <color name="surface_elevated">#1C1C1F</color>
+    <color name="stroke_subtle">#26FFFFFF</color>
+    <color name="accent_teal">#FFFFFF</color>
+    <color name="accent_teal_dark">#2C2C30</color>
+    <color name="accent_pink">#FA2D48</color>
+    <color name="accent_blue">#E4E4E7</color>
+    <color name="accent_green">#FFFFFF</color>
+    <color name="accent_green_bg">#22FFFFFF</color>
+    <color name="accent_amber">#E4E4E7</color>
+    <color name="accent_amber_bg">#1AFFFFFF</color>
+    <color name="accent_red">#FA2D48</color>
     <color name="text_primary">#FFFFFF</color>
-    <color name="text_secondary">#A8A2C7</color>
-    <color name="text_muted">#6D668F</color>
+    <color name="text_secondary">#A1A1AA</color>
+    <color name="text_muted">#71717A</color>
     <color name="white">#FFFFFF</color>
+    <color name="black">#000000</color>
 </resources>
