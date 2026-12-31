@@ -82,6 +82,8 @@ class ReceiverService : Service() {
     @Volatile
     private var senderCtrlPort: Int = 0
     @Volatile
+    private var pairedSenderAddress: java.net.InetAddress? = null
+    @Volatile
     private var fecRecoveredCount: Long = 0L
     @Volatile
     private var nackSentCount: Long = 0L
@@ -158,6 +160,9 @@ class ReceiverService : Service() {
         nackSentCount = 0L
         reorderedCount = 0L
         lostCount = 0L
+        pairedSenderAddress = null
+        senderCtrlAddress = null
+        senderCtrlPort = 0
         clockSync.reset()
 
         val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -276,25 +281,14 @@ class ReceiverService : Service() {
                 val sock = controlSocket ?: break
                 try {
                     sock.receive(pkt)
+                    val pinned = pairedSenderAddress
+                    if (pinned != null && pkt.address != pinned) continue
                     val t2 = ClockSyncEstimator.nowNs()
-                    val crypto = sessionCrypto
-                    val payload = if (crypto != null) {
-                        val dec = crypto.decrypt(SessionCrypto.DIR_CTRL_S2R, pkt.data, pkt.length)
-                        if (dec != null) {
-                            dec
-                        } else {
-                            // Allow unencrypted manual-IP fallback ONLY if packet isn't tagged ASE1
-                            if (pkt.length >= 4 && ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC) {
-                                continue
-                            }
-                            pkt.data.copyOf(pkt.length)
-                        }
-                    } else {
-                        pkt.data.copyOf(pkt.length)
+                    val crypto = sessionCrypto ?: continue
+                    val payload = crypto.decrypt(SessionCrypto.DIR_CTRL_S2R, pkt.data, pkt.length) ?: continue
+                    if (pairedSenderAddress == null) {
+                        pairedSenderAddress = pkt.address
                     }
-                    val wasEncrypted = pkt.length >= 4 &&
-                        ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC
-
                     val bb = ByteBuffer.wrap(payload)
                     if (bb.remaining() < 5) continue
                     val magic = bb.int
@@ -313,11 +307,7 @@ class ReceiverService : Service() {
                                 respBuf.putLong(t2)
                                 respBuf.putLong(t3)
                                 val plain = respBuf.array()
-                                val wire = if (wasEncrypted && crypto != null) {
-                                    crypto.encrypt(SessionCrypto.DIR_CTRL_R2S, plain)
-                                } else {
-                                    plain
-                                }
+                                val wire = crypto.encrypt(SessionCrypto.DIR_CTRL_R2S, plain)
                                 sock.send(DatagramPacket(wire, wire.size, pkt.address, pkt.port))
                             }
                         }
@@ -367,28 +357,27 @@ class ReceiverService : Service() {
                 val sock = audioSocket ?: break
                 try {
                     sock.receive(pkt)
-                    val crypto = sessionCrypto
-                    val isEnc = pkt.length >= 4 &&
-                        ByteBuffer.wrap(pkt.data, 0, 4).int == SessionCrypto.MAGIC_ENC
-                    val payload = if (crypto != null && isEnc) {
-                        val dec = crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length)
-                        if (dec == null) {
-                            rxFail++
-                            val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastStatsMs > 1200) {
-                                val qSize = synchronized(jitterLock) { jitterBuffer.size }
-                                emitStatus(
-                                    "RX: $rxOk pkts | fail: $rxFail (re-scan QR?)\nQueue: $qSize | Delay: $targetDelayMs ms",
-                                    running = true
-                                )
-                                lastStatsMs = nowMs
-                            }
-                            continue
+                    val pinned = pairedSenderAddress
+                    if (pinned != null && pkt.address != pinned) continue
+                    val crypto = sessionCrypto ?: continue
+                    val dec = crypto.decrypt(SessionCrypto.DIR_AUDIO_S2R, pkt.data, pkt.length)
+                    if (dec == null) {
+                        rxFail++
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastStatsMs > 1200) {
+                            val qSize = synchronized(jitterLock) { jitterBuffer.size }
+                            emitStatus(
+                                "RX $rxOk · fail $rxFail (re-scan QR)\nQ $qSize · ${targetDelayMs} ms",
+                                running = true
+                            )
+                            lastStatsMs = nowMs
                         }
-                        dec
-                    } else {
-                        pkt.data.copyOf(pkt.length)
+                        continue
                     }
+                    if (pairedSenderAddress == null) {
+                        pairedSenderAddress = pkt.address
+                    }
+                    val payload = dec
                     if (payload.size < Protocol.FEC_HEADER_BYTES) continue
                     val bb = ByteBuffer.wrap(payload)
                     val pktMagic = bb.int

@@ -370,11 +370,13 @@ class SenderService : Service() {
                 val sock = controlSocket ?: break
                 try {
                     sock.receive(pkt)
+                    val expectedPeer = peerAddress
+                    if (expectedPeer != null && pkt.address != expectedPeer) continue
                     val crypto = sessionCrypto
                     val payload = if (crypto != null) {
                         crypto.decrypt(SessionCrypto.DIR_CTRL_R2S, pkt.data, pkt.length) ?: continue
                     } else {
-                        pkt.data.copyOf(pkt.length)
+                        continue
                     }
                     val bb = ByteBuffer.wrap(payload)
                     if (bb.remaining() < 5) continue
