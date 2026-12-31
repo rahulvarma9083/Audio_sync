@@ -70,8 +70,19 @@ class MainActivity : AppCompatActivity() {
             .putString(Protocol.PREF_SESSION_KEY, payload.keyBase64)
             .apply()
         updateSecurityBadge(encrypted = true)
-        binding.tvStatus.text = "Paired securely with ${payload.ip} (AES-128-GCM).\nStarting stream..."
 
+        // Multi-Phone Party Mode: if already streaming to Android peers, add this phone live!
+        if (SenderService.isRunning && SenderService.currentWebUrl.isNullOrBlank()) {
+            startService(Intent(this, SenderService::class.java).apply {
+                action = SenderService.ACTION_ADD_PEER
+                putExtra(SenderService.EXTRA_PEER_IP, payload.ip)
+                putExtra(SenderService.EXTRA_SESSION_KEY, payload.keyBase64)
+            })
+            binding.tvStatus.text = "Adding ${payload.ip} to party..."
+            return@registerForActivityResult
+        }
+
+        binding.tvStatus.text = "Paired with ${payload.ip} · Starting..."
         // Auto-trigger MediaProjection so user connects in one flow!
         launchSenderCapture()
     }
@@ -159,6 +170,11 @@ class MainActivity : AppCompatActivity() {
                 }
             } else if (senderMode) {
                 binding.btnStartSender.text = if (running) "Stop" else "Stream"
+                binding.btnScanQr.text = if (running && SenderService.currentWebUrl.isNullOrBlank()) {
+                    "Add Another Phone"
+                } else {
+                    "Scan QR to Connect"
+                }
             } else {
                 binding.btnStartReceiver.text = if (running) "Stop Receiving" else "Start Receiving"
                 if (!localIp.isNullOrBlank()) {

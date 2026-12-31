@@ -31,6 +31,7 @@ class WebAudioServer(
 ) {
     companion object {
         const val WEB_PORT = 49155
+        const val MAX_WEB_CLIENTS = 4
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
         fun generateToken(): String {
@@ -52,9 +53,6 @@ class WebAudioServer(
     private var serverSocket: ServerSocket? = null
     private val executor = Executors.newCachedThreadPool()
     private val clients = CopyOnWriteArrayList<Socket>()
-
-    @Volatile
-    private var pinnedClientIp: String? = null
 
     @Volatile
     var onClientCountChanged: ((Int) -> Unit)? = null
@@ -89,7 +87,6 @@ class WebAudioServer(
 
     fun stop() {
         running.set(false)
-        pinnedClientIp = null
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -188,25 +185,19 @@ class WebAudioServer(
             val query = if ('?' in fullTarget) fullTarget.substringAfter('?') else ""
             val providedToken = parseQueryParam(query, "t")
 
-            // Strict one-time token verification
+            // Strict one-time token verification (allows up to MAX_WEB_CLIENTS party listeners)
             if (providedToken != token) {
                 sendText(output, "403 Forbidden", "Invalid or expired AudioSync link.")
                 sock.close()
                 return
             }
 
-            // Single-device IP lock
-            val existingIp = pinnedClientIp
-            if (existingIp != null && existingIp != remoteIp) {
-                sendText(output, "403 Forbidden", "AudioSync session already paired to another device.")
-                sock.close()
-                return
-            }
-            if (existingIp == null) {
-                pinnedClientIp = remoteIp
-            }
-
             if (path == "/ws") {
+                if (clients.size >= MAX_WEB_CLIENTS) {
+                    sendText(output, "503 Service Unavailable", "Party limit reached ($MAX_WEB_CLIENTS devices).")
+                    sock.close()
+                    return
+                }
                 val wsKey = req.headers["sec-websocket-key"]
                 if (wsKey.isNullOrBlank()) {
                     sendText(output, "400 Bad Request", "Missing WebSocket key")
@@ -223,9 +214,9 @@ class WebAudioServer(
                 output.write(handshake.toByteArray(Charsets.US_ASCII))
                 output.flush()
 
-                // Keep only one active audio WebSocket stream
+                // Remove stale duplicate socket from the same IP if reconnecting
                 for (old in clients) {
-                    if (old != sock) removeClient(old)
+                    if (old != sock && old.inetAddress?.hostAddress == remoteIp) removeClient(old)
                 }
                 clients.add(sock)
                 onClientCountChanged?.invoke(clients.size)

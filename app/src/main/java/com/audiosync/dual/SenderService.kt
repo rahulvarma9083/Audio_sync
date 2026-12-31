@@ -41,6 +41,8 @@ class SenderService : Service() {
 
     companion object {
         const val ACTION_START = "com.audiosync.dual.sender.START"
+        const val ACTION_ADD_PEER = "com.audiosync.dual.sender.ADD_PEER"
+        const val ACTION_REMOVE_PEER = "com.audiosync.dual.sender.REMOVE_PEER"
         const val ACTION_STOP = "com.audiosync.dual.sender.STOP"
         const val ACTION_SET_DELAY = "com.audiosync.dual.sender.SET_DELAY"
         const val ACTION_CALIBRATE = "com.audiosync.dual.sender.CALIBRATE"
@@ -62,6 +64,7 @@ class SenderService : Service() {
         const val EXTRA_LOCAL_IP = "local_ip"
         const val EXTRA_WEB_URL = "web_url"
         const val EXTRA_WEB_CLIENTS = "web_clients"
+        const val EXTRA_PEER_COUNT = "peer_count"
 
         private const val CHANNEL_ID = "audiosync_sender"
         private const val NOTIF_ID = 1001
@@ -77,6 +80,10 @@ class SenderService : Service() {
         @Volatile
         var currentWebClients: Int = 0
             private set
+
+        @Volatile
+        var currentPeerCount: Int = 0
+            private set
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -85,6 +92,7 @@ class SenderService : Service() {
     private var audioSocket: DatagramSocket? = null
     private var controlSocket: DatagramSocket? = null
     private var peerAddress: InetAddress? = null
+    private val peerManager = PeerManager()
     private var webServer: WebAudioServer? = null
     @Volatile
     private var webModeActive: Boolean = false
@@ -140,9 +148,44 @@ class SenderService : Service() {
                 if (!webMode && peerIp.isEmpty()) return START_NOT_STICKY
                 val keyB64 = intent.getStringExtra(EXTRA_SESSION_KEY)
                 sessionCrypto = keyB64?.let { SessionCrypto.decodeKey(it) }?.let { SessionCrypto(it) }
+                peerManager.clear()
+                if (!webMode && peerIp.isNotEmpty()) {
+                    peerManager.addOrReplace(peerIp, keyB64)
+                    currentPeerCount = peerManager.count
+                }
                 val label = if (webMode) "Ready for iPhone" else "Streaming audio to $peerIp"
                 startForegroundWithType(label)
                 startSender(resultCode, resultData, peerIp, webMode)
+            }
+            ACTION_ADD_PEER -> {
+                val peerIp = intent.getStringExtra(EXTRA_PEER_IP).orEmpty()
+                val keyB64 = intent.getStringExtra(EXTRA_SESSION_KEY)
+                val added = peerManager.addOrReplace(peerIp, keyB64)
+                currentPeerCount = peerManager.count
+                if (added != null) {
+                    if (peerAddress == null) peerAddress = added.address
+                    scope.launch {
+                        val sock = controlSocket ?: return@launch
+                        sendControlPacket(
+                            sock,
+                            added,
+                            ClockSyncEstimator.buildSetDelayPacket(added.address, currentDelayMs).data
+                        )
+                    }
+                    val total = peerManager.count
+                    emitStatus(
+                        if (total == 1) "Connected · 1 phone" else "Party Mode · $total phones",
+                        running = isRunning
+                    )
+                } else {
+                    emitStatus("Max ${PeerManager.MAX_PEERS} phones connected", running = isRunning)
+                }
+            }
+            ACTION_REMOVE_PEER -> {
+                val peerIp = intent.getStringExtra(EXTRA_PEER_IP).orEmpty()
+                peerManager.remove(peerIp)
+                currentPeerCount = peerManager.count
+                emitStatus("Connected · ${peerManager.count} phones", running = isRunning)
             }
             ACTION_SET_DELAY -> {
                 val delayMs = intent.getIntExtra(EXTRA_DELAY_MS, currentDelayMs)
@@ -366,8 +409,9 @@ class SenderService : Service() {
                             continue
                         }
 
-                        val target = peerAddress ?: continue
                         val sock = audioSocket ?: continue
+                        val peers = peerManager.all()
+                        if (peers.isEmpty()) continue
                         val plainLen = Protocol.AUDIO_HEADER_BYTES + sendLen
                         val plainCopy = packetBuf.array().copyOf(plainLen)
                         synchronized(sentRingLock) {
@@ -375,39 +419,51 @@ class SenderService : Service() {
                             sentRing[slot] = plainCopy
                             sentRingSeq[slot] = frameSeq
                         }
-                        val wireBytes = sessionCrypto?.encrypt(
-                            SessionCrypto.DIR_AUDIO_S2R,
-                            plainCopy,
-                            0,
-                            plainLen
-                        ) ?: plainCopy
-                        var sendErr: String? = null
-                        try {
-                            sock.send(DatagramPacket(wireBytes, wireBytes.size, target, Protocol.AUDIO_PORT))
-                            txPackets++
-                            if (fecGroup.isEmpty()) fecBaseSeq = frameSeq
-                            fecGroup.add(pcmCopy)
-                            if (fecGroup.size == Protocol.FEC_GROUP_SIZE) {
-                                val fecPlain = FecCodec.buildParityPacket(fecBaseSeq, fecGroup, Protocol.PCM_PAYLOAD_BYTES)
-                                val fecWire = sessionCrypto?.encrypt(
-                                    SessionCrypto.DIR_AUDIO_S2R,
-                                    fecPlain,
-                                    0,
-                                    fecPlain.size
-                                ) ?: fecPlain
-                                sock.send(DatagramPacket(fecWire, fecWire.size, target, Protocol.AUDIO_PORT))
-                                fecGroup.clear()
-                            }
-                        } catch (e: Exception) {
-                            sendErr = e.message
+                        if (fecGroup.isEmpty()) fecBaseSeq = frameSeq
+                        fecGroup.add(pcmCopy)
+                        val fecPlain = if (fecGroup.size == Protocol.FEC_GROUP_SIZE) {
+                            val p = FecCodec.buildParityPacket(fecBaseSeq, fecGroup, Protocol.PCM_PAYLOAD_BYTES)
+                            fecGroup.clear()
+                            p
+                        } else {
+                            null
                         }
+
+                        var sendErr: String? = null
+                        for (peer in peers) {
+                            val wireBytes = peer.crypto?.encrypt(
+                                SessionCrypto.DIR_AUDIO_S2R,
+                                plainCopy,
+                                0,
+                                plainLen
+                            ) ?: plainCopy
+                            try {
+                                sock.send(DatagramPacket(wireBytes, wireBytes.size, peer.address, Protocol.AUDIO_PORT))
+                                if (fecPlain != null) {
+                                    val fecWire = peer.crypto?.encrypt(
+                                        SessionCrypto.DIR_AUDIO_S2R,
+                                        fecPlain,
+                                        0,
+                                        fecPlain.size
+                                    ) ?: fecPlain
+                                    sock.send(DatagramPacket(fecWire, fecWire.size, peer.address, Protocol.AUDIO_PORT))
+                                }
+                            } catch (e: Exception) {
+                                sendErr = e.message
+                            }
+                        }
+                        txPackets++
 
                         val nowMs = System.currentTimeMillis()
                         if (nowMs - lastTxStatsMs > 1200 && System.currentTimeMillis() > holdStatusUntilMs) {
+                            val count = peers.size
+                            val avgRtt = peerManager.averageRttMs()
+                            val label = if (count == 1) "1 phone" else "$count phones"
                             val status = when {
                                 sendErr != null -> "Connection error"
-                                peakSample > 200 -> "Streaming · %.0f ms RTT".format(clockSync.rttMs)
-                                else -> "Connected · Play media audio"
+                                peakSample > 200 && count > 1 -> "Party Mode · $label · %.0f ms".format(avgRtt)
+                                peakSample > 200 -> "Streaming · %.0f ms RTT".format(avgRtt)
+                                else -> "Connected · $label"
                             }
                             emitStatus(status, running = true)
                             lastTxStatsMs = nowMs
@@ -431,14 +487,9 @@ class SenderService : Service() {
                 val sock = controlSocket ?: break
                 try {
                     sock.receive(pkt)
-                    val expectedPeer = peerAddress
-                    if (expectedPeer != null && pkt.address != expectedPeer) continue
-                    val crypto = sessionCrypto
-                    val payload = if (crypto != null) {
-                        crypto.decrypt(SessionCrypto.DIR_CTRL_R2S, pkt.data, pkt.length) ?: continue
-                    } else {
-                        continue
-                    }
+                    val peer = peerManager.findByAddress(pkt.address) ?: continue
+                    val crypto = peer.crypto ?: continue
+                    val payload = crypto.decrypt(SessionCrypto.DIR_CTRL_R2S, pkt.data, pkt.length) ?: continue
                     val bb = ByteBuffer.wrap(payload)
                     if (bb.remaining() < 5) continue
                     val magic = bb.int
@@ -450,7 +501,10 @@ class SenderService : Service() {
                                 val t2 = bb.long
                                 val t3 = bb.long
                                 val t4 = ClockSyncEstimator.nowNs()
-                                clockSync.recordSample(t1, t2, t3, t4)
+                                peer.clockSync.recordSample(t1, t2, t3, t4)
+                                if (peer.address == peerAddress) {
+                                    clockSync.recordSample(t1, t2, t3, t4)
+                                }
                             }
                         }
                         Protocol.CTRL_NACK -> {
@@ -460,17 +514,16 @@ class SenderService : Service() {
                                     val slot = missingSeq and 127
                                     if (sentRingSeq[slot] == missingSeq) sentRing[slot] else null
                                 }
-                                val target = peerAddress
-                                val sock = audioSocket
-                                if (cached != null && target != null && sock != null) {
-                                    val wire = sessionCrypto?.encrypt(
+                                val audioSock = audioSocket
+                                if (cached != null && audioSock != null) {
+                                    val wire = crypto.encrypt(
                                         SessionCrypto.DIR_AUDIO_S2R,
                                         cached,
                                         0,
                                         cached.size
-                                    ) ?: cached
+                                    )
                                     try {
-                                        sock.send(DatagramPacket(wire, wire.size, target, Protocol.AUDIO_PORT))
+                                        audioSock.send(DatagramPacket(wire, wire.size, peer.address, Protocol.AUDIO_PORT))
                                         nackServedCount++
                                     } catch (_: Exception) {
                                     }
@@ -485,18 +538,28 @@ class SenderService : Service() {
 
         pingJob = scope.launch {
             while (isActive && isRunning) {
-                val target = peerAddress
                 val sock = controlSocket
-                if (target != null && sock != null) {
-                    sendControlPacket(sock, target, ClockSyncEstimator.buildPingPacket(target).data)
+                if (sock != null) {
+                    for (peer in peerManager.all()) {
+                        sendControlPacket(sock, peer, ClockSyncEstimator.buildPingPacket(peer.address).data)
+                    }
                 }
                 delay(500)
             }
         }
     }
 
+    private fun sendControlPacket(socket: DatagramSocket, peer: PeerManager.Peer, plain: ByteArray) {
+        val wire = peer.crypto?.encrypt(SessionCrypto.DIR_CTRL_S2R, plain) ?: plain
+        ClockSyncEstimator.sendUdpSafe(
+            socket,
+            DatagramPacket(wire, wire.size, peer.address, Protocol.CONTROL_PORT)
+        )
+    }
+
     private fun sendControlPacket(socket: DatagramSocket, target: InetAddress, plain: ByteArray) {
-        val wire = sessionCrypto?.encrypt(SessionCrypto.DIR_CTRL_S2R, plain) ?: plain
+        val peer = peerManager.findByAddress(target)
+        val wire = (peer?.crypto ?: sessionCrypto)?.encrypt(SessionCrypto.DIR_CTRL_S2R, plain) ?: plain
         ClockSyncEstimator.sendUdpSafe(
             socket,
             DatagramPacket(wire, wire.size, target, Protocol.CONTROL_PORT)
@@ -505,10 +568,13 @@ class SenderService : Service() {
 
     private fun pushDelayToReceiver(delayMs: Int) {
         scope.launch {
-            val target = peerAddress ?: return@launch
             val sock = controlSocket ?: return@launch
-            sendControlPacket(sock, target, ClockSyncEstimator.buildSetDelayPacket(target, delayMs).data)
-            emitStatus("Updated Phone 2 delay to $delayMs ms", running = isRunning)
+            for (peer in peerManager.all()) {
+                sendControlPacket(sock, peer, ClockSyncEstimator.buildSetDelayPacket(peer.address, delayMs).data)
+            }
+            val n = peerManager.count
+            val label = if (n == 1) "receiver" else "$n phones"
+            emitStatus("Sync set to $delayMs ms ($label)", running = isRunning)
         }
     }
 
@@ -612,6 +678,8 @@ class SenderService : Service() {
         webModeActive = false
         currentWebUrl = null
         currentWebClients = 0
+        peerManager.clear()
+        currentPeerCount = 0
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         wifiLock?.let { if (it.isHeld) it.release() }
@@ -626,9 +694,10 @@ class SenderService : Service() {
             putExtra(EXTRA_RTT_MS, clockSync.rttMs)
             putExtra(EXTRA_TARGET_DELAY_MS, currentDelayMs)
             putExtra(EXTRA_RUNNING, running)
-            putExtra(EXTRA_ENCRYPTED, sessionCrypto != null || currentWebUrl != null)
+            putExtra(EXTRA_ENCRYPTED, sessionCrypto != null || peerManager.hasAny() || currentWebUrl != null)
             currentWebUrl?.let { putExtra(EXTRA_WEB_URL, it) }
             putExtra(EXTRA_WEB_CLIENTS, currentWebClients)
+            putExtra(EXTRA_PEER_COUNT, currentPeerCount)
         }
         sendBroadcast(intent)
     }
