@@ -3,6 +3,7 @@ package com.audiosync.dual
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,17 +12,21 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.RenderEffect
 import android.graphics.Shader
+import android.graphics.drawable.ColorDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.widget.ProgressBar
 import android.widget.SeekBar
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -656,33 +661,64 @@ class MainActivity : AppCompatActivity() {
                 AppUpdater.checkForUpdate(currentVersion)
             } ?: return@launch
             if (isFinishing || isDestroyed) return@launch
-            val msg = if (info.notes.isNotBlank()) {
-                "Version ${info.version} is available.\n\n${info.notes}"
-            } else {
-                "Version ${info.version} is available. Update now?"
-            }
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Update available")
-                .setMessage(msg)
-                .setPositiveButton("Update") { _, _ ->
-                    binding.tvStatus.text = "Downloading v${info.version}..."
-                    uiScope.launch {
-                        val apk = withContext(Dispatchers.IO) {
-                            AppUpdater.downloadApk(this@MainActivity, info.apkUrl)
-                        }
-                        if (apk != null) {
-                            val started = AppUpdater.promptInstall(this@MainActivity, apk)
-                            if (!started) {
-                                binding.tvStatus.text = "Allow installs from AudioSync, then tap Update again"
-                            }
-                        } else {
-                            binding.tvStatus.text = "Update download failed"
-                        }
-                    }
-                }
-                .setNegativeButton("Later", null)
-                .show()
+            showLiquidGlassUpdateDialog(info)
         }
+    }
+
+    private fun showLiquidGlassUpdateDialog(info: AppUpdater.UpdateInfo) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val view = layoutInflater.inflate(R.layout.dialog_update, null)
+        dialog.setContentView(view)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(
+                (resources.displayMetrics.widthPixels * 0.88f).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setDimAmount(0.62f)
+        }
+
+        val tvVersion = view.findViewById<TextView>(R.id.tvUpdateVersion)
+        val tvNotes = view.findViewById<TextView>(R.id.tvUpdateNotes)
+        val pbUpdate = view.findViewById<ProgressBar>(R.id.pbUpdate)
+        val btnLater = view.findViewById<View>(R.id.btnUpdateLater)
+        val btnNow = view.findViewById<TextView>(R.id.btnUpdateNow)
+
+        tvVersion.text = "v${info.version}"
+        tvNotes.text = if (info.notes.isNotBlank()) info.notes else "Improvements and fixes."
+
+        btnLater.setOnClickListener { dialog.dismiss() }
+        btnNow.setOnClickListener {
+            btnNow.isEnabled = false
+            btnLater.isEnabled = false
+            btnNow.text = "Downloading..."
+            pbUpdate.visibility = View.VISIBLE
+            uiScope.launch {
+                val apk = withContext(Dispatchers.IO) {
+                    AppUpdater.downloadApk(this@MainActivity, info.apkUrl)
+                }
+                if (apk != null) {
+                    val started = AppUpdater.promptInstall(this@MainActivity, apk)
+                    if (!started) {
+                        btnNow.isEnabled = true
+                        btnLater.isEnabled = true
+                        btnNow.text = "Install"
+                        pbUpdate.visibility = View.GONE
+                        tvNotes.text = "Allow installs from AudioSync, then tap Install."
+                    } else {
+                        dialog.dismiss()
+                    }
+                } else {
+                    btnNow.isEnabled = true
+                    btnLater.isEnabled = true
+                    btnNow.text = "Retry"
+                    pbUpdate.visibility = View.GONE
+                    tvNotes.text = "Download failed. Check internet and retry."
+                }
+            }
+        }
+        dialog.show()
     }
 
     override fun onDestroy() {
