@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +19,9 @@ import android.widget.SeekBar
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.audiosync.dual.databinding.ActivityMainBinding
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -160,8 +166,31 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // Proper edge-to-edge top/bottom safe insets so header never overlaps status bar
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContent) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val side = (22 * resources.displayMetrics.density).toInt()
+            v.setPadding(
+                side,
+                bars.top + (12 * resources.displayMetrics.density).toInt(),
+                side,
+                bars.bottom + (16 * resources.displayMetrics.density).toInt()
+            )
+            insets
+        }
+
+        // Hardware-accelerated GPU blur on ambient backdrop layer (same technique as LastWave on Android 12+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            binding.ambientBackdrop.setRenderEffect(
+                RenderEffect.createBlurEffect(110f, 110f, Shader.TileMode.CLAMP)
+            )
+        }
 
         val prefs = getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE)
         val savedIp = prefs.getString(Protocol.PREF_LAST_PEER_IP, "") ?: ""
@@ -174,14 +203,24 @@ class MainActivity : AppCompatActivity() {
         refreshLocalIp()
         requestNeededPermissions()
 
-        binding.modeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            senderMode = checkedId == R.id.btnModeSender
-            iphoneMode = checkedId == R.id.btnModeIphone
+        val selectTab: (Int) -> Unit = { selected ->
+            senderMode = selected == 0
+            iphoneMode = selected == 2
             binding.cardSender.visibility = if (senderMode) View.VISIBLE else View.GONE
-            binding.cardReceiver.visibility = if (!senderMode && !iphoneMode) View.VISIBLE else View.GONE
+            binding.cardReceiver.visibility = if (selected == 1) View.VISIBLE else View.GONE
             binding.cardIphone.visibility = if (iphoneMode) View.VISIBLE else View.GONE
             binding.layoutSyncBar.visibility = if (iphoneMode) View.GONE else View.VISIBLE
+
+            val tabs = listOf(binding.btnModeSender, binding.btnModeReceiver, binding.btnModeIphone)
+            tabs.forEachIndexed { idx, tv ->
+                if (idx == selected) {
+                    tv.setBackgroundResource(R.drawable.bg_pill_active)
+                    tv.setTextColor(Color.BLACK)
+                } else {
+                    tv.background = null
+                    tv.setTextColor(Color.argb(180, 255, 255, 255))
+                }
+            }
 
             if (iphoneMode) {
                 val activeWeb = SenderService.currentWebUrl
@@ -209,6 +248,9 @@ class MainActivity : AppCompatActivity() {
                 updateStateBadge(SenderService.isRunning)
             }
         }
+        binding.btnModeSender.setOnClickListener { selectTab(0) }
+        binding.btnModeReceiver.setOnClickListener { selectTab(1) }
+        binding.btnModeIphone.setOnClickListener { selectTab(2) }
 
         binding.btnStartIphone.setOnClickListener {
             if (SenderService.isRunning && !SenderService.currentWebUrl.isNullOrBlank()) {
