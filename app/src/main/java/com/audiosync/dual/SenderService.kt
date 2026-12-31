@@ -389,10 +389,10 @@ class SenderService : Service() {
                         }
                         filled = leftover
 
-                        // Always feed Web Audio Server if iPhone mode is active
+                        // Feed Web Audio Server with exact monotonic server capture timestamp for auto-sync
                         val srv = webServer
                         if (srv != null && srv.connectedClients > 0) {
-                            srv.broadcastPcm(pcmCopy, sendLen)
+                            srv.broadcastPcm(pcmCopy, sendLen, captureNs)
                         }
                         if (webModeActive) {
                             val nowMs = System.currentTimeMillis()

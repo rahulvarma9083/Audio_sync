@@ -1,5 +1,6 @@
 package com.audiosync.dual
 
+import android.os.SystemClock
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
@@ -7,6 +8,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -103,10 +106,32 @@ class WebAudioServer(
         executor.shutdownNow()
     }
 
-    /** Sends raw 48 kHz 16-bit stereo PCM bytes as an RFC 6455 binary WebSocket frame. */
-    fun broadcastPcm(pcm: ByteArray, length: Int) {
+    /**
+     * Sends a timestamped 48 kHz 16-bit stereo PCM frame as an RFC 6455 binary WebSocket frame.
+     * Wire layout: [8-byte little-endian Float64 serverCaptureMs][PCM bytes].
+     */
+    fun broadcastPcm(pcm: ByteArray, length: Int, captureNs: Long = SystemClock.elapsedRealtimeNanos()) {
         if (clients.isEmpty() || !running.get()) return
-        val frame = encodeBinaryWsFrame(pcm, length)
+        val totalLen = 8 + length
+        val payload = ByteArray(totalLen)
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putDouble(captureNs / 1_000_000.0)
+        System.arraycopy(pcm, 0, payload, 8, length)
+        val frame = encodeWsFrame(0x82.toByte(), payload, totalLen)
+        sendToAllClients(frame)
+    }
+
+    private fun sendTextWsFrame(sock: Socket, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val frame = encodeWsFrame(0x81.toByte(), bytes, bytes.size)
+        val out = sock.getOutputStream()
+        synchronized(sock) {
+            out.write(frame)
+            out.flush()
+        }
+    }
+
+    private fun sendToAllClients(frame: ByteArray) {
         for (sock in clients) {
             try {
                 val out = sock.getOutputStream()
@@ -120,14 +145,14 @@ class WebAudioServer(
         }
     }
 
-    private fun encodeBinaryWsFrame(data: ByteArray, len: Int): ByteArray {
+    private fun encodeWsFrame(firstByte: Byte, data: ByteArray, len: Int): ByteArray {
         val headerSize = when {
             len <= 125 -> 2
             len <= 65535 -> 4
             else -> 10
         }
         val out = ByteArray(headerSize + len)
-        out[0] = 0x82.toByte() // FIN=1, opcode=2 (binary)
+        out[0] = firstByte
         when {
             len <= 125 -> {
                 out[1] = len.toByte()
@@ -221,12 +246,17 @@ class WebAudioServer(
                 clients.add(sock)
                 onClientCountChanged?.invoke(clients.size)
 
-                // Drain/wait until client closes or sends close opcode
-                val buf = ByteArray(256)
+                // Handle incoming masked WebSocket frames (client clock-sync PINGs & Close)
                 while (running.get() && sock.isConnected && !sock.isClosed) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n > 0 && (buf[0].toInt() and 0x0F) == 0x08) break // Close frame
+                    val msg = readClientWsTextFrame(input) ?: break
+                    if (msg.contains("\"t\":\"p\"")) {
+                        val cIdx = msg.indexOf("\"c\":")
+                        if (cIdx >= 0) {
+                            val cStr = msg.substring(cIdx + 4).takeWhile { it.isDigit() || it == '.' || it == '-' || it == 'e' || it == 'E' || it == '+' }
+                            val serverNowMs = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
+                            sendTextWsFrame(sock, "{\"t\":\"q\",\"c\":$cStr,\"s\":$serverNowMs}")
+                        }
+                    }
                 }
                 removeClient(sock)
             } else {
@@ -257,6 +287,48 @@ class WebAudioServer(
         if (removed) {
             onClientCountChanged?.invoke(clients.size)
         }
+    }
+
+    /** Reads one RFC 6455 masked client text frame. Returns null on EOF or Close opcode. */
+    private fun readClientWsTextFrame(input: BufferedInputStream): String? {
+        val b0 = input.read()
+        if (b0 < 0) return null
+        val opcode = b0 and 0x0F
+        if (opcode == 0x08) return null // Close
+        val b1 = input.read()
+        if (b1 < 0) return null
+        val masked = (b1 and 0x80) != 0
+        var len = b1 and 0x7F
+        if (len == 126) {
+            val hi = input.read()
+            val lo = input.read()
+            if (hi < 0 || lo < 0) return null
+            len = (hi shl 8) or lo
+        } else if (len == 127 || len > 4096) {
+            return null
+        }
+        val mask = ByteArray(4)
+        if (masked) {
+            var r = 0
+            while (r < 4) {
+                val n = input.read(mask, r, 4 - r)
+                if (n < 0) return null
+                r += n
+            }
+        }
+        val payload = ByteArray(len)
+        var got = 0
+        while (got < len) {
+            val n = input.read(payload, got, len - got)
+            if (n < 0) return null
+            got += n
+        }
+        if (masked) {
+            for (i in 0 until len) {
+                payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+            }
+        }
+        return if (opcode == 0x01) String(payload, Charsets.UTF_8) else ""
     }
 
     private fun sendText(out: OutputStream, status: String, body: String) {
@@ -369,20 +441,97 @@ class WebAudioServer(
   </div>
 <script>
 const TOKEN = "$tok";
-let ws = null, ctx = null, nextTime = 0, delayMs = 110, wakeLock = null, active = false;
+let ws = null, ctx = null, nextTime = 0, delayMs = 90, wakeLock = null, active = false;
+let syncTimer = null, clockOffsetMs = 0, hasSync = false, samples = [], pendingChunks = [], chunkStartTs = 0;
+let lastErrMs = 0, lastRttMs = 0;
 const orb = document.getElementById('orb');
 const statusEl = document.getElementById('status');
 const btn = document.getElementById('toggle');
 const delayEl = document.getElementById('delayVal');
 
-document.getElementById('minus').onclick = () => { delayMs = Math.max(40, delayMs - 10); delayEl.textContent = delayMs + ' ms'; };
-document.getElementById('plus').onclick = () => { delayMs = Math.min(350, delayMs + 10); delayEl.textContent = delayMs + ' ms'; };
+document.getElementById('minus').onclick = () => { delayMs = Math.max(15, delayMs - 5); delayEl.textContent = delayMs + ' ms'; };
+document.getElementById('plus').onclick = () => { delayMs = Math.min(500, delayMs + 5); delayEl.textContent = delayMs + ' ms'; };
+
+function nowMs() { return ctx ? ctx.currentTime * 1000 : performance.now(); }
+
+function sendPing() {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ t: 'p', c: nowMs() }));
+  }
+}
+
+function recordSyncSample(c, s) {
+  const t4 = nowMs();
+  const rtt = t4 - c;
+  if (rtt < 0 || rtt > 500) return;
+  lastRttMs = rtt;
+  const offset = s - (c + rtt * 0.5);
+  samples.push({ rtt, offset });
+  if (samples.length > 16) samples.shift();
+  // NTP / @ircam/sync style: median of the lowest-RTT half rejects Wi-Fi jitter spikes
+  const sorted = samples.slice().sort((a, b) => a.rtt - b.rtt);
+  const best = sorted.slice(0, Math.max(1, Math.ceil(sorted.length / 2))).map(x => x.offset).sort((a, b) => a - b);
+  const median = best[Math.floor(best.length / 2)];
+  clockOffsetMs = hasSync ? (clockOffsetMs * 0.7 + median * 0.3) : median;
+  hasSync = true;
+}
+
+function flushCoalesced() {
+  if (!ctx || !active || pendingChunks.length === 0) return;
+  let totalFrames = 0;
+  for (const c of pendingChunks) totalFrames += c.frames;
+  if (totalFrames <= 0) { pendingChunks = []; return; }
+
+  const buf = ctx.createBuffer(2, totalFrames, 48000);
+  const L = buf.getChannelData(0);
+  const R = buf.getChannelData(1);
+  let writePos = 0;
+  for (const c of pendingChunks) {
+    for (let i = 0; i < c.frames; i++) {
+      L[writePos] = c.view.getInt16(8 + i * 4, true) / 32768;
+      R[writePos] = c.view.getInt16(8 + i * 4 + 2, true) / 32768;
+      writePos++;
+    }
+  }
+  const tsMs = chunkStartTs;
+  pendingChunks = [];
+
+  const hwMs = ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000;
+  const targetMs = hasSync
+    ? (tsMs - clockOffsetMs + delayMs - hwMs)
+    : (nowMs() + delayMs);
+  const targetTime = targetMs / 1000;
+  const now = ctx.currentTime;
+
+  let rate = 1.0;
+  if (nextTime < now + 0.01 || Math.abs((nextTime - targetTime) * 1000) > 45) {
+    nextTime = Math.max(now + 0.02, targetTime);
+    lastErrMs = 0;
+  } else {
+    // Snapcast-style smooth inaudible playbackRate drift lock (±0.15%)
+    const errMs = (nextTime - targetTime) * 1000;
+    lastErrMs = errMs;
+    if (Math.abs(errMs) > 2) {
+      rate = Math.max(0.9985, Math.min(1.0015, 1.0 + errMs * 0.00005));
+    }
+  }
+
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.playbackRate.value = rate;
+  src.connect(ctx.destination);
+  src.start(nextTime);
+  nextTime += buf.duration / rate;
+}
 
 async function startAudio() {
   active = true;
+  samples = [];
+  hasSync = false;
+  pendingChunks = [];
   btn.textContent = 'Stop';
   btn.className = 'btn stop';
-  statusEl.textContent = 'Connecting...';
+  statusEl.textContent = 'Syncing clock...';
   try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch(e){}
   ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   if (ctx.state === 'suspended') await ctx.resume();
@@ -393,41 +542,43 @@ async function startAudio() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     orb.classList.add('live');
-    statusEl.textContent = 'Playing in sync';
+    // Fast initial NTP burst (6 probes) then gentle 1s maintenance pings
+    for (let k = 0; k < 6; k++) setTimeout(sendPing, k * 120);
+    syncTimer = setInterval(() => {
+      sendPing();
+      if (hasSync) {
+        const lockLabel = Math.abs(lastErrMs) < 5 ? 'Auto-locked' : 'Trimming';
+        statusEl.textContent = lockLabel + ' · ' + Math.round(lastRttMs) + ' ms RTT';
+      }
+    }, 1000);
   };
   ws.onmessage = (ev) => {
     if (!ctx || !active) return;
+    if (typeof ev.data === 'string') {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.t === 'q') recordSyncSample(Number(m.c), Number(m.s));
+      } catch(e){}
+      return;
+    }
+    if (ev.data.byteLength <= 8) return;
     const view = new DataView(ev.data);
-    const frameCount = Math.floor(ev.data.byteLength / 4);
-    if (frameCount <= 0) return;
-    const buf = ctx.createBuffer(2, frameCount, 48000);
-    const L = buf.getChannelData(0);
-    const R = buf.getChannelData(1);
-    for (let i = 0; i < frameCount; i++) {
-      L[i] = view.getInt16(i * 4, true) / 32768;
-      R[i] = view.getInt16(i * 4 + 2, true) / 32768;
-    }
-    const now = ctx.currentTime;
-    const target = delayMs / 1000;
-    if (nextTime < now + 0.015 || nextTime > now + target + 0.12) {
-      nextTime = now + target;
-    }
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    src.start(nextTime);
-    nextTime += buf.duration;
+    const tsMs = view.getFloat64(0, true);
+    const frames = Math.floor((ev.data.byteLength - 8) / 4);
+    if (frames <= 0) return;
+    if (pendingChunks.length === 0) chunkStartTs = tsMs;
+    pendingChunks.push({ view, frames });
+    // Coalesce 4 x 5 ms = 20 ms chunks for 4x lower Safari JS jitter
+    if (pendingChunks.length >= 4) flushCoalesced();
   };
-  ws.onclose = () => {
-    if (active) stopAudio('Disconnected');
-  };
-  ws.onerror = () => {
-    if (active) stopAudio('Connection lost');
-  };
+  ws.onclose = () => { if (active) stopAudio('Disconnected'); };
+  ws.onerror = () => { if (active) stopAudio('Connection lost'); };
 }
 
 function stopAudio(msg) {
   active = false;
+  pendingChunks = [];
+  if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
   orb.classList.remove('live');
   btn.textContent = 'Play';
   btn.className = 'btn';
