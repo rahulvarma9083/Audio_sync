@@ -616,58 +616,33 @@ class MainActivity : AppCompatActivity() {
 
     private fun playSplashAnimation() {
         binding.rootContent.alpha = 0f
-        binding.rootContent.translationY = 18f
+        binding.rootContent.scaleX = 0.96f
+        binding.rootContent.scaleY = 0.96f
 
-        binding.ivSplashLogo.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(420L)
-            .setInterpolator(OvershootInterpolator(1.6f))
-            .withEndAction {
-                binding.ivSplashLogo.animate()
-                    .scaleX(1.06f)
-                    .scaleY(1.06f)
-                    .setDuration(180L)
+        binding.splashLogoView.start(
+            onReadyToReveal = {
+                if (isFinishing || isDestroyed) return@start
+                binding.splashOverlay.animate()
+                    .alpha(0f)
+                    .setDuration(320L)
+                    .setInterpolator(DecelerateInterpolator())
                     .withEndAction {
-                        binding.ivSplashLogo.animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(160L)
-                            .start()
+                        binding.splashOverlay.visibility = View.GONE
                     }
                     .start()
+
+                binding.rootContent.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(420L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            },
+            onFinished = {
+                binding.splashOverlay.visibility = View.GONE
             }
-            .start()
-
-        binding.tvSplashTitle.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setStartDelay(160L)
-            .setDuration(360L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
-        binding.splashOverlay.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            binding.splashOverlay.animate()
-                .alpha(0f)
-                .scaleX(1.04f)
-                .scaleY(1.04f)
-                .setDuration(300L)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction {
-                    binding.splashOverlay.visibility = View.GONE
-                }
-                .start()
-
-            binding.rootContent.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setDuration(360L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-        }, 920L)
+        )
     }
 
     private fun checkForAppUpdate() {
