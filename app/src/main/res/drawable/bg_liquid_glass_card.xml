@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Outer specular rim highlight (crisp top sheen, soft fade downward) -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:centerColor="#28FFFFFF"
+                android:endColor="#12FFFFFF"
+                android:startColor="#66FFFFFF"
+                android:type="linear" />
+            <corners android:radius="30dp" />
+        </shape>
+    </item>
+    <!-- Frosted translucent glass body (correct #AARRGGBB) -->
+    <item
+        android:bottom="1dp"
+        android:left="1dp"
+        android:right="1dp"
+        android:top="1.2dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:centerColor="#99141418"
+                android:endColor="#B30C0C10"
+                android:startColor="#8022222A"
+                android:type="linear" />
+            <corners android:radius="29dp" />
+        </shape>
+    </item>
+</layer-list>

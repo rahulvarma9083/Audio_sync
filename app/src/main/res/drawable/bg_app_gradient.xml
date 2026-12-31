@@ -1,10 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <gradient
-        android:angle="270"
-        android:centerColor="#09090B"
-        android:endColor="#000000"
-        android:startColor="#17171B"
-        android:type="linear" />
-</shape>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Base pure AMOLED obsidian -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#050507" />
+        </shape>
+    </item>
+    <!-- Soft atmospheric cool light orb (top-left, lets Liquid Glass refract depth) -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:centerX="0.22"
+                android:centerY="0.16"
+                android:endColor="#00000000"
+                android:gradientRadius="420dp"
+                android:startColor="#30FFFFFF"
+                android:type="radial" />
+        </shape>
+    </item>
+    <!-- Subtle warm-crimson ambient mist (bottom-right, Apple Music / LastWave touch) -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:centerX="0.82"
+                android:centerY="0.72"
+                android:endColor="#00000000"
+                android:gradientRadius="360dp"
+                android:startColor="#26FA2D48"
+                android:type="radial" />
+        </shape>
+    </item>
+    <!-- Soft silver-mist center backlight behind the visualizer -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:centerX="0.50"
+                android:centerY="0.40"
+                android:endColor="#00000000"
+                android:gradientRadius="280dp"
+                android:startColor="#1EFFFFFF"
+                android:type="radial" />
+        </shape>
+    </item>
+</layer-list>
