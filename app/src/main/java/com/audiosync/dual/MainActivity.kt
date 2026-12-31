@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.view.View
 import android.widget.SeekBar
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -202,6 +203,7 @@ class MainActivity : AppCompatActivity() {
         updateSecurityBadge(encrypted = pairedSessionKey != null)
         refreshLocalIp()
         requestNeededPermissions()
+        checkForAppUpdate()
 
         val selectTab: (Int) -> Unit = { selected ->
             senderMode = selected == 0
@@ -558,6 +560,46 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onStop()
+    }
+
+    private fun checkForAppUpdate() {
+        val currentVersion = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+        } catch (_: Exception) {
+            "1.0.0"
+        }
+        uiScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                AppUpdater.checkForUpdate(currentVersion)
+            } ?: return@launch
+            if (isFinishing || isDestroyed) return@launch
+            val msg = if (info.notes.isNotBlank()) {
+                "Version ${info.version} is available.\n\n${info.notes}"
+            } else {
+                "Version ${info.version} is available. Update now?"
+            }
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Update available")
+                .setMessage(msg)
+                .setPositiveButton("Update") { _, _ ->
+                    binding.tvStatus.text = "Downloading v${info.version}..."
+                    uiScope.launch {
+                        val apk = withContext(Dispatchers.IO) {
+                            AppUpdater.downloadApk(this@MainActivity, info.apkUrl)
+                        }
+                        if (apk != null) {
+                            val started = AppUpdater.promptInstall(this@MainActivity, apk)
+                            if (!started) {
+                                binding.tvStatus.text = "Allow installs from AudioSync, then tap Update again"
+                            }
+                        } else {
+                            binding.tvStatus.text = "Update download failed"
+                        }
+                    }
+                }
+                .setNegativeButton("Later", null)
+                .show()
+        }
     }
 
     override fun onDestroy() {

@@ -1,0 +1,168 @@
+package com.audiosync.dual
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Free, zero-server in-app updater backed by GitHub Releases.
+ *
+ * Security guarantees:
+ *  - HTTPS only; strictly validates download host is GitHub.
+ *  - Installs strictly through Android's system package installer via FileProvider,
+ *    so Android verifies the APK signature matches before allowing an upgrade.
+ *  - Never installs silently without user tapping Update.
+ */
+object AppUpdater {
+
+    private const val RELEASES_LATEST_URL =
+        "https://api.github.com/repos/rahulvarma9083/Audio_sync/releases/latest"
+
+    private val ALLOWED_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+
+    data class UpdateInfo(
+        val version: String,
+        val apkUrl: String,
+        val notes: String
+    )
+
+    /** Returns positive if [remote] is newer than [local], 0 if equal, negative otherwise. */
+    fun compareVersions(remote: String, local: String): Int {
+        val r = remote.trim().removePrefix("v").removePrefix("V").split(".").mapNotNull { it.toIntOrNull() }
+        val l = local.trim().removePrefix("v").removePrefix("V").split(".").mapNotNull { it.toIntOrNull() }
+        val max = maxOf(r.size, l.size)
+        for (i in 0 until max) {
+            val rv = r.getOrElse(i) { 0 }
+            val lv = l.getOrElse(i) { 0 }
+            if (rv != lv) return rv.compareTo(lv)
+        }
+        return 0
+    }
+
+    fun isAllowedApkUrl(urlStr: String): Boolean {
+        return try {
+            val url = URL(urlStr)
+            url.protocol.equals("https", ignoreCase = true) &&
+                ALLOWED_HOSTS.any { url.host.equals(it, ignoreCase = true) } &&
+                url.path.lowercase().endsWith(".apk")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Checks GitHub Releases for a newer APK. Returns null if up-to-date, offline, or no APK asset. */
+    fun checkForUpdate(currentVersion: String): UpdateInfo? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(RELEASES_LATEST_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "AudioSync-Android")
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            val tag = json.optString("tag_name", "").trim()
+            if (tag.isEmpty() || compareVersions(tag, currentVersion) <= 0) return null
+
+            val assets = json.optJSONArray("assets") ?: return null
+            var apkUrl: String? = null
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name", "")
+                val dl = asset.optString("browser_download_url", "")
+                if (name.lowercase().endsWith(".apk") && isAllowedApkUrl(dl)) {
+                    apkUrl = dl
+                    break
+                }
+            }
+            val url = apkUrl ?: return null
+            val notes = json.optString("body", "").trim().take(240)
+            UpdateInfo(version = tag.removePrefix("v").removePrefix("V"), apkUrl = url, notes = notes)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** Downloads [apkUrl] to app cache/updates/audiosync-update.apk. Returns file or null on failure. */
+    fun downloadApk(context: Context, apkUrl: String): File? {
+        if (!isAllowedApkUrl(apkUrl)) return null
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val outFile = File(dir, "audiosync-update.apk")
+        var currentUrl = apkUrl
+        var redirects = 0
+        while (redirects < 5) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "AudioSync-Android")
+                }
+                val code = conn.responseCode
+                if (code in 301..308) {
+                    val loc = conn.getHeaderField("Location") ?: return null
+                    if (!isAllowedApkUrl(loc)) return null
+                    currentUrl = loc
+                    redirects++
+                    continue
+                }
+                if (code != HttpURLConnection.HTTP_OK) return null
+                conn.inputStream.use { input ->
+                    outFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                return if (outFile.length() > 100_000L) outFile else null
+            } catch (_: Exception) {
+                outFile.delete()
+                return null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    /** Prompts the system package installer for [apkFile], or opens the one-time permission toggle. */
+    fun promptInstall(context: Context, apkFile: File): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return false
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            apkFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return true
+    }
+}
