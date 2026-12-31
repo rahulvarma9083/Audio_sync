@@ -50,6 +50,7 @@ class SenderService : Service() {
         const val EXTRA_PEER_IP = "peer_ip"
         const val EXTRA_DELAY_MS = "delay_ms"
         const val EXTRA_SESSION_KEY = "session_key"
+        const val EXTRA_WEB_MODE = "web_mode"
 
         const val BROADCAST_STATUS = "com.audiosync.dual.STATUS"
         const val EXTRA_STATUS_TEXT = "status_text"
@@ -59,12 +60,22 @@ class SenderService : Service() {
         const val EXTRA_ENCRYPTED = "encrypted"
         const val EXTRA_QR_URI = "qr_uri"
         const val EXTRA_LOCAL_IP = "local_ip"
+        const val EXTRA_WEB_URL = "web_url"
+        const val EXTRA_WEB_CLIENTS = "web_clients"
 
         private const val CHANNEL_ID = "audiosync_sender"
         private const val NOTIF_ID = 1001
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var currentWebUrl: String? = null
+            private set
+
+        @Volatile
+        var currentWebClients: Int = 0
             private set
     }
 
@@ -74,6 +85,9 @@ class SenderService : Service() {
     private var audioSocket: DatagramSocket? = null
     private var controlSocket: DatagramSocket? = null
     private var peerAddress: InetAddress? = null
+    private var webServer: WebAudioServer? = null
+    @Volatile
+    private var webModeActive: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -121,11 +135,14 @@ class SenderService : Service() {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
                 @Suppress("DEPRECATION")
                 val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                val peerIp = intent.getStringExtra(EXTRA_PEER_IP) ?: return START_NOT_STICKY
+                val webMode = intent.getBooleanExtra(EXTRA_WEB_MODE, false)
+                val peerIp = intent.getStringExtra(EXTRA_PEER_IP).orEmpty()
+                if (!webMode && peerIp.isEmpty()) return START_NOT_STICKY
                 val keyB64 = intent.getStringExtra(EXTRA_SESSION_KEY)
                 sessionCrypto = keyB64?.let { SessionCrypto.decodeKey(it) }?.let { SessionCrypto(it) }
-                startForegroundWithType("Streaming audio to $peerIp")
-                startSender(resultCode, resultData, peerIp)
+                val label = if (webMode) "Ready for iPhone" else "Streaming audio to $peerIp"
+                startForegroundWithType(label)
+                startSender(resultCode, resultData, peerIp, webMode)
             }
             ACTION_SET_DELAY -> {
                 val delayMs = intent.getIntExtra(EXTRA_DELAY_MS, currentDelayMs)
@@ -160,15 +177,16 @@ class SenderService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startSender(resultCode: Int, resultData: Intent?, peerIp: String) {
+    private fun startSender(resultCode: Int, resultData: Intent?, peerIp: String, webMode: Boolean) {
         stopSender()
         if (resultData == null) {
-            emitStatus("Missing screen-capture permission", running = false)
+            emitStatus("Missing capture permission", running = false)
             stopSelf()
             return
         }
 
         isRunning = true
+        webModeActive = webMode
         clockSync.reset()
 
         val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -188,20 +206,40 @@ class SenderService : Service() {
 
         scope.launch {
             try {
-                val targetAddr = InetAddress.getByName(peerIp)
-                peerAddress = targetAddr
-                val localBind = DiscoveryHelper.findLocalAddressForPeer(targetAddr)
-                audioSocket = (if (localBind != null) {
-                    DatagramSocket(InetSocketAddress(localBind, 0))
+                if (webMode) {
+                    val hostAddr = DiscoveryHelper.getLanInterfaces().firstOrNull()?.address
+                    val hostIp = hostAddr?.hostAddress ?: "0.0.0.0"
+                    val srv = WebAudioServer(hostAddr, WebAudioServer.WEB_PORT)
+                    if (!srv.start()) {
+                        emitStatus("Could not start iPhone server", running = false)
+                        stopSender()
+                        stopSelf()
+                        return@launch
+                    }
+                    srv.onClientCountChanged = { count ->
+                        currentWebClients = count
+                        val msg = if (count > 0) "iPhone connected" else "Waiting for iPhone"
+                        emitStatus(msg, running = isRunning)
+                    }
+                    webServer = srv
+                    currentWebUrl = srv.pairingUrl(hostIp)
+                    currentWebClients = 0
                 } else {
-                    DatagramSocket()
-                }).apply {
-                    sendBufferSize = 256 * 1024
-                }
-                controlSocket = if (localBind != null) {
-                    DatagramSocket(InetSocketAddress(localBind, 0)).apply { soTimeout = 2000 }
-                } else {
-                    DatagramSocket().apply { soTimeout = 2000 }
+                    val targetAddr = InetAddress.getByName(peerIp)
+                    peerAddress = targetAddr
+                    val localBind = DiscoveryHelper.findLocalAddressForPeer(targetAddr)
+                    audioSocket = (if (localBind != null) {
+                        DatagramSocket(InetSocketAddress(localBind, 0))
+                    } else {
+                        DatagramSocket()
+                    }).apply {
+                        sendBufferSize = 256 * 1024
+                    }
+                    controlSocket = if (localBind != null) {
+                        DatagramSocket(InetSocketAddress(localBind, 0)).apply { soTimeout = 2000 }
+                    } else {
+                        DatagramSocket().apply { soTimeout = 2000 }
+                    }
                 }
 
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -244,11 +282,16 @@ class SenderService : Service() {
                     return@launch
                 }
 
-                startControlLoops()
-                pushDelayToReceiver(currentDelayMs)
+                if (!webMode) {
+                    startControlLoops()
+                    pushDelayToReceiver(currentDelayMs)
+                }
 
                 rec.startRecording()
-                emitStatus("Streaming to $peerIp (delay ${currentDelayMs} ms)", running = true)
+                emitStatus(
+                    if (webMode) "Scan QR with iPhone camera" else "Connected · Play media audio",
+                    running = true
+                )
 
                 val pcmBuf = ByteArray(Protocol.PCM_PAYLOAD_BYTES)
                 val packetBuf = ByteBuffer.allocate(Protocol.AUDIO_PACKET_BYTES)
@@ -302,6 +345,26 @@ class SenderService : Service() {
                             System.arraycopy(pcmBuf, sendLen, pcmBuf, 0, leftover)
                         }
                         filled = leftover
+
+                        // Always feed Web Audio Server if iPhone mode is active
+                        val srv = webServer
+                        if (srv != null && srv.connectedClients > 0) {
+                            srv.broadcastPcm(pcmCopy, sendLen)
+                        }
+                        if (webModeActive) {
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastTxStatsMs > 1200) {
+                                val status = when {
+                                    srv == null || srv.connectedClients == 0 -> "Scan QR with iPhone camera"
+                                    peakSample > 200 -> "Streaming to iPhone"
+                                    else -> "iPhone connected · Play audio"
+                                }
+                                emitStatus(status, running = true)
+                                lastTxStatsMs = nowMs
+                                peakSample = 0
+                            }
+                            continue
+                        }
 
                         val target = peerAddress ?: continue
                         val sock = audioSocket ?: continue
@@ -544,6 +607,11 @@ class SenderService : Service() {
         audioSocket = null
         controlSocket?.close()
         controlSocket = null
+        webServer?.stop()
+        webServer = null
+        webModeActive = false
+        currentWebUrl = null
+        currentWebClients = 0
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         wifiLock?.let { if (it.isHeld) it.release() }
@@ -558,7 +626,9 @@ class SenderService : Service() {
             putExtra(EXTRA_RTT_MS, clockSync.rttMs)
             putExtra(EXTRA_TARGET_DELAY_MS, currentDelayMs)
             putExtra(EXTRA_RUNNING, running)
-            putExtra(EXTRA_ENCRYPTED, sessionCrypto != null)
+            putExtra(EXTRA_ENCRYPTED, sessionCrypto != null || currentWebUrl != null)
+            currentWebUrl?.let { putExtra(EXTRA_WEB_URL, it) }
+            putExtra(EXTRA_WEB_CLIENTS, currentWebClients)
         }
         sendBroadcast(intent)
     }

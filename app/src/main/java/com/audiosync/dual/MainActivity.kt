@@ -31,6 +31,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var senderMode = true
+    private var iphoneMode = false
+    private var pendingWebMode = false
     private var pairedSessionKey: String? = null
     private var currentDelayMs: Int = Protocol.DEFAULT_DELAY_MS
 
@@ -62,9 +64,23 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            if (pendingWebMode) {
+                pendingWebMode = false
+                val intent = Intent(this, SenderService::class.java).apply {
+                    action = SenderService.ACTION_START
+                    putExtra(SenderService.EXTRA_RESULT_CODE, result.resultCode)
+                    putExtra(SenderService.EXTRA_RESULT_DATA, result.data)
+                    putExtra(SenderService.EXTRA_WEB_MODE, true)
+                }
+                ContextCompat.startForegroundService(this, intent)
+                binding.btnStartIphone.text = "Stop iPhone Share"
+                binding.tvIphoneStatus.text = "Starting local server..."
+                updateStateBadge(running = true)
+                return@registerForActivityResult
+            }
             val ip = binding.etPeerIp.text?.toString()?.trim().orEmpty()
             if (ip.isEmpty() || !PairingPayload.isValidIpv4(ip)) {
-                binding.tvStatus.text = "Enter a valid Phone 2 IPv4 address or scan QR code."
+                binding.tvStatus.text = "Scan QR or enter valid IP"
                 return@registerForActivityResult
             }
             getSharedPreferences(Protocol.PREFS_NAME, MODE_PRIVATE).edit()
@@ -74,14 +90,17 @@ class MainActivity : AppCompatActivity() {
                 putExtra(SenderService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(SenderService.EXTRA_RESULT_DATA, result.data)
                 putExtra(SenderService.EXTRA_PEER_IP, ip)
+                putExtra(SenderService.EXTRA_WEB_MODE, false)
                 pairedSessionKey?.let { putExtra(SenderService.EXTRA_SESSION_KEY, it) }
             }
             ContextCompat.startForegroundService(this, intent)
-            binding.btnStartSender.text = "Stop Streaming"
+            binding.btnStartSender.text = "Stop"
             updateStateBadge(running = true)
             updateSecurityBadge(encrypted = pairedSessionKey != null)
         } else {
-            binding.tvStatus.text = "Screen/audio capture permission cancelled."
+            pendingWebMode = false
+            binding.tvStatus.text = "Permission cancelled"
+            binding.tvIphoneStatus.text = "Permission cancelled"
         }
     }
 
@@ -103,6 +122,7 @@ class MainActivity : AppCompatActivity() {
             val encrypted = intent.getBooleanExtra(SenderService.EXTRA_ENCRYPTED, false)
             val qrUri = intent.getStringExtra(SenderService.EXTRA_QR_URI)
             val localIp = intent.getStringExtra(SenderService.EXTRA_LOCAL_IP)
+            val webUrl = intent.getStringExtra(SenderService.EXTRA_WEB_URL)
 
             binding.tvStatus.text = text
             updateDelayUi(delayMs)
@@ -111,8 +131,18 @@ class MainActivity : AppCompatActivity() {
                 updateSecurityBadge(encrypted)
             }
 
-            if (senderMode) {
-                binding.btnStartSender.text = if (running) "Stop Streaming" else "Start Streaming"
+            if (iphoneMode) {
+                binding.btnStartIphone.text = if (running) "Stop iPhone Share" else "Start iPhone Share"
+                binding.tvIphoneStatus.text = text
+                if (running && !webUrl.isNullOrBlank()) {
+                    renderIphoneQr(webUrl)
+                } else if (!running) {
+                    binding.iphoneQrContainer.visibility = View.GONE
+                    binding.tvIphoneUrl.visibility = View.GONE
+                    binding.tvIphoneStatus.text = "No app needed · Open in Safari"
+                }
+            } else if (senderMode) {
+                binding.btnStartSender.text = if (running) "Stop" else "Stream"
             } else {
                 binding.btnStartReceiver.text = if (running) "Stop Receiving" else "Start Receiving"
                 if (!localIp.isNullOrBlank()) {
@@ -122,7 +152,7 @@ class MainActivity : AppCompatActivity() {
                     renderQrCode(qrUri)
                 } else if (!running) {
                     binding.qrContainer.visibility = View.GONE
-                    binding.tvQrHint.text = "Tap Start Receiving to generate a fresh encrypted QR code"
+                    binding.tvQrHint.text = "Tap Start to show QR code"
                 }
             }
         }
@@ -147,9 +177,24 @@ class MainActivity : AppCompatActivity() {
         binding.modeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             senderMode = checkedId == R.id.btnModeSender
+            iphoneMode = checkedId == R.id.btnModeIphone
             binding.cardSender.visibility = if (senderMode) View.VISIBLE else View.GONE
-            binding.cardReceiver.visibility = if (senderMode) View.GONE else View.VISIBLE
-            if (!senderMode) {
+            binding.cardReceiver.visibility = if (!senderMode && !iphoneMode) View.VISIBLE else View.GONE
+            binding.cardIphone.visibility = if (iphoneMode) View.VISIBLE else View.GONE
+            binding.layoutSyncBar.visibility = if (iphoneMode) View.GONE else View.VISIBLE
+
+            if (iphoneMode) {
+                val activeWeb = SenderService.currentWebUrl
+                if (SenderService.isRunning && !activeWeb.isNullOrBlank()) {
+                    renderIphoneQr(activeWeb)
+                    binding.btnStartIphone.text = "Stop iPhone Share"
+                } else {
+                    binding.iphoneQrContainer.visibility = View.GONE
+                    binding.tvIphoneUrl.visibility = View.GONE
+                    binding.btnStartIphone.text = "Start iPhone Share"
+                }
+                updateStateBadge(SenderService.isRunning && !activeWeb.isNullOrBlank())
+            } else if (!senderMode) {
                 refreshLocalIp()
                 val activeQr = ReceiverService.currentQrUri
                 if (ReceiverService.isRunning && !activeQr.isNullOrBlank()) {
@@ -160,8 +205,35 @@ class MainActivity : AppCompatActivity() {
                 updateStateBadge(ReceiverService.isRunning)
             } else {
                 binding.btnStartSender.text =
-                    if (SenderService.isRunning) "Stop Streaming" else "Start Streaming"
+                    if (SenderService.isRunning) "Stop" else "Stream"
                 updateStateBadge(SenderService.isRunning)
+            }
+        }
+
+        binding.btnStartIphone.setOnClickListener {
+            if (SenderService.isRunning && !SenderService.currentWebUrl.isNullOrBlank()) {
+                startService(Intent(this, SenderService::class.java).apply {
+                    action = SenderService.ACTION_STOP
+                })
+                binding.btnStartIphone.text = "Start iPhone Share"
+                binding.iphoneQrContainer.visibility = View.GONE
+                binding.tvIphoneUrl.visibility = View.GONE
+                binding.tvIphoneStatus.text = "No app needed · Open in Safari"
+                updateStateBadge(false)
+            } else {
+                if (!hasLocalNetworkPermission()) {
+                    requestLocalNetworkPermission()
+                    binding.tvIphoneStatus.text = "Grant Local Network permission first"
+                    return@setOnClickListener
+                }
+                if (!hasRecordPermission()) {
+                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    binding.tvIphoneStatus.text = "Grant Microphone permission first"
+                    return@setOnClickListener
+                }
+                pendingWebMode = true
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                projectionLauncher.launch(mpm.createScreenCaptureIntent())
             }
         }
 
@@ -309,7 +381,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        pendingWebMode = false
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun renderIphoneQr(url: String) {
+        uiScope.launch {
+            val bmp = withContext(Dispatchers.Default) {
+                PairingPayload.generateQrBitmap(url, 560)
+            }
+            binding.ivIphoneQr.setImageBitmap(bmp)
+            binding.iphoneQrContainer.visibility = View.VISIBLE
+            binding.tvIphoneUrl.text = url
+            binding.tvIphoneUrl.visibility = View.VISIBLE
+        }
     }
 
     private fun renderQrCode(uri: String) {

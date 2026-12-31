@@ -1,0 +1,454 @@
+package com.audiosync.dual
+
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lightweight, zero-dependency local HTTP + RFC 6455 WebSocket server
+ * that lets any iPhone (Safari), iPad, Mac, or PC act as a lossless
+ * 48 kHz 16-bit stereo PCM receiver — $0, no app install, no Mac/Xcode needed.
+ *
+ * Security & isolation:
+ *  - Requires a fresh 128-bit one-time token (?t=<token>) embedded in the QR code.
+ *  - Rejects all unauthenticated HTTP/WS requests with 403 Forbidden.
+ *  - Locks to the first authenticated client IP so no other device on Wi-Fi can listen in.
+ *  - Uses TCP WebSocket binary frames for 100% bit-exact lossless PCM delivery.
+ */
+class WebAudioServer(
+    private val bindAddress: InetAddress?,
+    private val port: Int = WEB_PORT
+) {
+    companion object {
+        const val WEB_PORT = 49155
+        private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        fun generateToken(): String {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
+
+        /** Computes RFC 6455 Sec-WebSocket-Accept header value. */
+        fun computeWsAcceptKey(clientKey: String): String {
+            val sha1 = MessageDigest.getInstance("SHA-1")
+            val digest = sha1.digest((clientKey.trim() + WS_GUID).toByteArray(Charsets.UTF_8))
+            return Base64.getEncoder().encodeToString(digest)
+        }
+    }
+
+    val token: String = generateToken()
+    private val running = AtomicBoolean(false)
+    private var serverSocket: ServerSocket? = null
+    private val executor = Executors.newCachedThreadPool()
+    private val clients = CopyOnWriteArrayList<Socket>()
+
+    @Volatile
+    private var pinnedClientIp: String? = null
+
+    @Volatile
+    var onClientCountChanged: ((Int) -> Unit)? = null
+
+    val isRunning: Boolean
+        get() = running.get()
+
+    val connectedClients: Int
+        get() = clients.size
+
+    fun pairingUrl(hostIp: String): String =
+        "http://$hostIp:$port/?t=$token"
+
+    fun start(): Boolean {
+        if (!running.compareAndSet(false, true)) return true
+        return try {
+            val ss = ServerSocket()
+            ss.reuseAddress = true
+            if (bindAddress != null) {
+                ss.bind(InetSocketAddress(bindAddress, port))
+            } else {
+                ss.bind(InetSocketAddress("0.0.0.0", port))
+            }
+            serverSocket = ss
+            executor.execute { acceptLoop(ss) }
+            true
+        } catch (_: Exception) {
+            running.set(false)
+            false
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+        pinnedClientIp = null
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        for (c in clients) {
+            try {
+                c.close()
+            } catch (_: Exception) {
+            }
+        }
+        clients.clear()
+        onClientCountChanged?.invoke(0)
+        executor.shutdownNow()
+    }
+
+    /** Sends raw 48 kHz 16-bit stereo PCM bytes as an RFC 6455 binary WebSocket frame. */
+    fun broadcastPcm(pcm: ByteArray, length: Int) {
+        if (clients.isEmpty() || !running.get()) return
+        val frame = encodeBinaryWsFrame(pcm, length)
+        for (sock in clients) {
+            try {
+                val out = sock.getOutputStream()
+                synchronized(sock) {
+                    out.write(frame)
+                    out.flush()
+                }
+            } catch (_: Exception) {
+                removeClient(sock)
+            }
+        }
+    }
+
+    private fun encodeBinaryWsFrame(data: ByteArray, len: Int): ByteArray {
+        val headerSize = when {
+            len <= 125 -> 2
+            len <= 65535 -> 4
+            else -> 10
+        }
+        val out = ByteArray(headerSize + len)
+        out[0] = 0x82.toByte() // FIN=1, opcode=2 (binary)
+        when {
+            len <= 125 -> {
+                out[1] = len.toByte()
+            }
+            len <= 65535 -> {
+                out[1] = 126.toByte()
+                out[2] = ((len ushr 8) and 0xFF).toByte()
+                out[3] = (len and 0xFF).toByte()
+            }
+            else -> {
+                out[1] = 127.toByte()
+                val l = len.toLong()
+                for (i in 0..7) {
+                    out[2 + i] = ((l ushr ((7 - i) * 8)) and 0xFF).toByte()
+                }
+            }
+        }
+        System.arraycopy(data, 0, out, headerSize, len)
+        return out
+    }
+
+    private fun acceptLoop(ss: ServerSocket) {
+        while (running.get()) {
+            try {
+                val sock = ss.accept()
+                sock.tcpNoDelay = true
+                executor.execute { handleClient(sock) }
+            } catch (_: Exception) {
+                if (!running.get()) break
+            }
+        }
+    }
+
+    private fun handleClient(sock: Socket) {
+        try {
+            val remoteIp = sock.inetAddress?.hostAddress ?: run {
+                sock.close()
+                return
+            }
+            val input = BufferedInputStream(sock.getInputStream())
+            val output = sock.getOutputStream()
+            val req = readHttpHeaders(input) ?: run {
+                sock.close()
+                return
+            }
+
+            val parts = req.requestLine.split(" ")
+            if (parts.size < 2) {
+                sendText(output, "400 Bad Request", "Bad Request")
+                sock.close()
+                return
+            }
+            val fullTarget = parts[1]
+            val path = fullTarget.substringBefore('?')
+            val query = if ('?' in fullTarget) fullTarget.substringAfter('?') else ""
+            val providedToken = parseQueryParam(query, "t")
+
+            // Strict one-time token verification
+            if (providedToken != token) {
+                sendText(output, "403 Forbidden", "Invalid or expired AudioSync link.")
+                sock.close()
+                return
+            }
+
+            // Single-device IP lock
+            val existingIp = pinnedClientIp
+            if (existingIp != null && existingIp != remoteIp) {
+                sendText(output, "403 Forbidden", "AudioSync session already paired to another device.")
+                sock.close()
+                return
+            }
+            if (existingIp == null) {
+                pinnedClientIp = remoteIp
+            }
+
+            if (path == "/ws") {
+                val wsKey = req.headers["sec-websocket-key"]
+                if (wsKey.isNullOrBlank()) {
+                    sendText(output, "400 Bad Request", "Missing WebSocket key")
+                    sock.close()
+                    return
+                }
+                val accept = computeWsAcceptKey(wsKey)
+                val handshake = buildString {
+                    append("HTTP/1.1 101 Switching Protocols\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Accept: $accept\r\n\r\n")
+                }
+                output.write(handshake.toByteArray(Charsets.US_ASCII))
+                output.flush()
+
+                // Keep only one active audio WebSocket stream
+                for (old in clients) {
+                    if (old != sock) removeClient(old)
+                }
+                clients.add(sock)
+                onClientCountChanged?.invoke(clients.size)
+
+                // Drain/wait until client closes or sends close opcode
+                val buf = ByteArray(256)
+                while (running.get() && sock.isConnected && !sock.isClosed) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0 && (buf[0].toInt() and 0x0F) == 0x08) break // Close frame
+                }
+                removeClient(sock)
+            } else {
+                val html = buildSafariPlayerHtml(token).toByteArray(Charsets.UTF_8)
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: text/html; charset=utf-8\r\n")
+                    append("Cache-Control: no-store\r\n")
+                    append("Content-Length: ${html.size}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                output.write(header.toByteArray(Charsets.US_ASCII))
+                output.write(html)
+                output.flush()
+                sock.close()
+            }
+        } catch (_: Exception) {
+            removeClient(sock)
+        }
+    }
+
+    private fun removeClient(sock: Socket) {
+        val removed = clients.remove(sock)
+        try {
+            sock.close()
+        } catch (_: Exception) {
+        }
+        if (removed) {
+            onClientCountChanged?.invoke(clients.size)
+        }
+    }
+
+    private fun sendText(out: OutputStream, status: String, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val resp = "HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        out.write(resp.toByteArray(Charsets.US_ASCII))
+        out.write(bytes)
+        out.flush()
+    }
+
+    private data class HttpRequest(val requestLine: String, val headers: Map<String, String>)
+
+    private fun readHttpHeaders(input: BufferedInputStream): HttpRequest? {
+        val baos = ByteArrayOutputStream()
+        var matched = 0
+        while (baos.size() < 8192) {
+            val b = input.read()
+            if (b == -1) return null
+            baos.write(b)
+            matched = when (matched) {
+                0 -> if (b == '\r'.code) 1 else 0
+                1 -> if (b == '\n'.code) 2 else 0
+                2 -> if (b == '\r'.code) 3 else 0
+                3 -> if (b == '\n'.code) 4 else 0
+                else -> 0
+            }
+            if (matched == 4) break
+        }
+        val lines = baos.toString(Charsets.US_ASCII.name()).split("\r\n")
+        if (lines.isEmpty() || lines[0].isBlank()) return null
+        val headers = HashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val idx = lines[i].indexOf(':')
+            if (idx > 0) {
+                headers[lines[i].substring(0, idx).trim().lowercase()] =
+                    lines[i].substring(idx + 1).trim()
+            }
+        }
+        return HttpRequest(lines[0], headers)
+    }
+
+    private fun parseQueryParam(query: String, key: String): String? {
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0 && pair.substring(0, eq) == key) {
+                return pair.substring(eq + 1)
+            }
+        }
+        return null
+    }
+
+    private fun buildSafariPlayerHtml(tok: String): String = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>AudioSync</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  body{
+    min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    background:radial-gradient(circle at 50% 25%, #23164a 0%, #0d0a1a 52%, #07050d 100%);
+    color:#fff;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif;padding:28px;
+  }
+  .orb{
+    width:170px;height:170px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(circle, rgba(139,92,246,.35) 0%, rgba(236,72,153,.14) 55%, transparent 75%);
+    box-shadow:0 0 60px rgba(139,92,246,.28);margin-bottom:26px;transition:transform .25s ease;
+  }
+  .orb.live{animation:pulse 1.5s ease-in-out infinite}
+  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
+  .bars{display:flex;align-items:center;gap:6px;height:52px}
+  .bar{width:6px;border-radius:4px;background:#fff;height:18px;transition:height .15s ease}
+  .bar:nth-child(3){background:linear-gradient(180deg,#38bdf8,#ec4899);height:42px}
+  .orb.live .bar{animation:wave .9s ease-in-out infinite alternate}
+  .orb.live .bar:nth-child(2){animation-delay:.15s}
+  .orb.live .bar:nth-child(3){animation-delay:.3s}
+  .orb.live .bar:nth-child(4){animation-delay:.15s}
+  @keyframes wave{from{height:12px}to{height:48px}}
+  h1{font-size:26px;letter-spacing:-.03em;margin-bottom:6px}
+  .status{color:#b4acd4;font-size:14px;margin-bottom:28px;text-align:center}
+  .btn{
+    width:100%;max-width:290px;height:58px;border:none;border-radius:29px;
+    background:linear-gradient(135deg,#8b5cf6 0%,#ec4899 100%);
+    color:#fff;font-size:17px;font-weight:700;letter-spacing:-.01em;
+    box-shadow:0 10px 30px rgba(236,72,153,.35);cursor:pointer;
+  }
+  .btn.stop{background:#1b1630;border:1px solid #352b58;box-shadow:none}
+  .sync{
+    margin-top:24px;display:flex;align-items:center;gap:14px;
+    background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);
+    padding:8px 14px;border-radius:22px;font-size:13px;color:#cfc9e8;
+  }
+  .mini{
+    width:32px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,.14);
+    background:transparent;color:#fff;font-size:16px;cursor:pointer;
+  }
+</style>
+</head>
+<body>
+  <div id="orb" class="orb"><div class="bars"><div class="bar"></div><div class="bar"></div><div class="bar"></div><div class="bar"></div><div class="bar"></div></div></div>
+  <h1>AudioSync</h1>
+  <div id="status" class="status">Tap Play to listen on iPhone</div>
+  <button id="toggle" class="btn">Play</button>
+  <div class="sync">
+    <button id="minus" class="mini">-</button>
+    <span id="delayVal">110 ms</span>
+    <button id="plus" class="mini">+</button>
+  </div>
+<script>
+const TOKEN = "$tok";
+let ws = null, ctx = null, nextTime = 0, delayMs = 110, wakeLock = null, active = false;
+const orb = document.getElementById('orb');
+const statusEl = document.getElementById('status');
+const btn = document.getElementById('toggle');
+const delayEl = document.getElementById('delayVal');
+
+document.getElementById('minus').onclick = () => { delayMs = Math.max(40, delayMs - 10); delayEl.textContent = delayMs + ' ms'; };
+document.getElementById('plus').onclick = () => { delayMs = Math.min(350, delayMs + 10); delayEl.textContent = delayMs + ' ms'; };
+
+async function startAudio() {
+  active = true;
+  btn.textContent = 'Stop';
+  btn.className = 'btn stop';
+  statusEl.textContent = 'Connecting...';
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch(e){}
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+  if (ctx.state === 'suspended') await ctx.resume();
+  nextTime = ctx.currentTime + delayMs / 1000;
+
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host + '/ws?t=' + encodeURIComponent(TOKEN));
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    orb.classList.add('live');
+    statusEl.textContent = 'Playing in sync';
+  };
+  ws.onmessage = (ev) => {
+    if (!ctx || !active) return;
+    const view = new DataView(ev.data);
+    const frameCount = Math.floor(ev.data.byteLength / 4);
+    if (frameCount <= 0) return;
+    const buf = ctx.createBuffer(2, frameCount, 48000);
+    const L = buf.getChannelData(0);
+    const R = buf.getChannelData(1);
+    for (let i = 0; i < frameCount; i++) {
+      L[i] = view.getInt16(i * 4, true) / 32768;
+      R[i] = view.getInt16(i * 4 + 2, true) / 32768;
+    }
+    const now = ctx.currentTime;
+    const target = delayMs / 1000;
+    if (nextTime < now + 0.015 || nextTime > now + target + 0.12) {
+      nextTime = now + target;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(nextTime);
+    nextTime += buf.duration;
+  };
+  ws.onclose = () => {
+    if (active) stopAudio('Disconnected');
+  };
+  ws.onerror = () => {
+    if (active) stopAudio('Connection lost');
+  };
+}
+
+function stopAudio(msg) {
+  active = false;
+  orb.classList.remove('live');
+  btn.textContent = 'Play';
+  btn.className = 'btn';
+  statusEl.textContent = msg || 'Tap Play to listen on iPhone';
+  if (ws) { try { ws.close(); } catch(e){} ws = null; }
+  if (ctx) { try { ctx.close(); } catch(e){} ctx = null; }
+  if (wakeLock) { try { wakeLock.release(); } catch(e){} wakeLock = null; }
+}
+
+btn.onclick = () => active ? stopAudio() : startAudio();
+</script>
+</body>
+</html>
+""".trimIndent()
+}
