@@ -1,11 +1,12 @@
 package com.audiosync.dual
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -155,7 +156,10 @@ object AppUpdater {
         return null
     }
 
-    /** Prompts the system package installer for [apkFile], or opens the one-time permission toggle. */
+    /**
+     * Installs [apkFile] directly via Android's native [PackageInstaller.Session] API
+     * (skips the "Open with Package Installer" chooser and avoids hung installs).
+     */
     fun promptInstall(context: Context, apkFile: File): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
@@ -167,17 +171,41 @@ object AppUpdater {
             context.startActivity(intent)
             return false
         }
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            val pi = context.packageManager.packageInstaller
+            // Abandon any stale abandoned sessions from earlier interrupted updates
+            try {
+                for (info in pi.mySessions) {
+                    if (!info.isActive) {
+                        pi.abandonSession(info.sessionId)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(context.packageName)
+            }
+            val sessionId = pi.createSession(params)
+            pi.openSession(sessionId).use { session ->
+                apkFile.inputStream().use { input ->
+                    session.openWrite("audiosync.apk", 0, apkFile.length()).use { out ->
+                        input.copyTo(out)
+                        session.fsync(out)
+                    }
+                }
+                val intent = Intent(context, UpdateInstallReceiver::class.java)
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pending = PendingIntent.getBroadcast(context, sessionId, intent, flags)
+                session.commit(pending.intentSender)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
-        context.startActivity(intent)
-        return true
     }
 }

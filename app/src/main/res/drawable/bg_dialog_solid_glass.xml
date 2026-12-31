@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Crisp subtle glass rim highlight -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:centerColor="#2EFFFFFF"
+                android:endColor="#18FFFFFF"
+                android:startColor="#55FFFFFF"
+                android:type="linear" />
+            <corners android:radius="30dp" />
+        </shape>
+    </item>
+    <!-- High-opacity frosted obsidian body so background elements never bleed through -->
+    <item
+        android:bottom="1dp"
+        android:left="1dp"
+        android:right="1dp"
+        android:top="1.2dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:centerColor="#F5121216"
+                android:endColor="#FA0A0A0E"
+                android:startColor="#F01B1B22"
+                android:type="linear" />
+            <corners android:radius="29dp" />
+        </shape>
+    </item>
+</layer-list>

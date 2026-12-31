@@ -692,7 +692,7 @@ class MainActivity : AppCompatActivity() {
                 (resources.displayMetrics.widthPixels * 0.88f).toInt(),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setDimAmount(0.62f)
+            setDimAmount(0.78f)
         }
 
         val tvVersion = view.findViewById<TextView>(R.id.tvUpdateVersion)
