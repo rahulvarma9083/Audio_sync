@@ -1,62 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-
-    <!-- Refined outer wireless sync arcs -->
+    <!-- 5 centered waveform bars matching our Liquid Glass obsidian + white + crimson UI -->
     <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M31,37 A24,24 0 0,0 31,71"
-        android:strokeAlpha="0.55"
-        android:strokeColor="#2DD4BF"
-        android:strokeLineCap="round"
-        android:strokeWidth="4.2" />
+        android:fillAlpha="0.65"
+        android:fillColor="#FFFFFF"
+        android:pathData="M30.8,47a3.2,3.2 0 0,1 6.4,0v14a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M77,37 A24,24 0 0,1 77,71"
-        android:strokeAlpha="0.55"
-        android:strokeColor="#38BDF8"
-        android:strokeLineCap="round"
-        android:strokeWidth="4.2" />
-
-    <!-- Crisp inner dual-channel arcs -->
+        android:fillColor="#FFFFFF"
+        android:pathData="M40.8,37a3.2,3.2 0 0,1 6.4,0v34a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M41.5,42.5 A14.5,14.5 0 0,0 41.5,65.5"
-        android:strokeColor="#2DD4BF"
-        android:strokeLineCap="round"
-        android:strokeWidth="4.8" />
+        android:fillColor="#FA2D48"
+        android:pathData="M50.8,30a3.2,3.2 0 0,1 6.4,0v48a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M66.5,42.5 A14.5,14.5 0 0,1 66.5,65.5"
-        android:strokeColor="#38BDF8"
-        android:strokeLineCap="round"
-        android:strokeWidth="4.8" />
-
-    <!-- Clean centered sync core -->
-    <path android:pathData="M54,45.5a8.5,8.5 0 1,0 0,17a8.5,8.5 0 1,0 0,-17z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="62.5"
-                android:endY="62.5"
-                android:startX="45.5"
-                android:startY="45.5"
-                android:type="linear">
-                <item android:color="#2DD4BF" android:offset="0" />
-                <item android:color="#38BDF8" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
-
-    <!-- Minimal crisp inner pulse notch -->
+        android:fillColor="#FFFFFF"
+        android:pathData="M60.8,37a3.2,3.2 0 0,1 6.4,0v34a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M49,54 L51.4,54 L53,49.8 L55,58.2 L56.6,54 L59,54"
-        android:strokeColor="#081018"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2.1" />
+        android:fillAlpha="0.65"
+        android:fillColor="#FFFFFF"
+        android:pathData="M70.8,47a3.2,3.2 0 0,1 6.4,0v14a3.2,3.2 0 0,1 -6.4,0z" />
 </vector>
