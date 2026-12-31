@@ -74,7 +74,17 @@ class ReceiverService : Service() {
     private var discJob: Job? = null
 
     private val jitterBuffer = TreeMap<Int, AudioFrame>()
+    private val fecParityMap = HashMap<Int, ByteArray>()
+    private val nackSentMs = HashMap<Int, Long>()
     private val jitterLock = Any()
+    @Volatile
+    private var senderCtrlAddress: java.net.InetAddress? = null
+    @Volatile
+    private var senderCtrlPort: Int = 0
+    @Volatile
+    private var fecRecoveredCount: Long = 0L
+    @Volatile
+    private var nackSentCount: Long = 0L
     @Volatile
     private var reorderedCount: Long = 0L
     @Volatile
@@ -139,9 +149,13 @@ class ReceiverService : Service() {
         isRunning = true
         synchronized(jitterLock) {
             jitterBuffer.clear()
+            fecParityMap.clear()
+            nackSentMs.clear()
             lastSeqEnqueued = -1
             nextPlaySeq = -1
         }
+        fecRecoveredCount = 0L
+        nackSentCount = 0L
         reorderedCount = 0L
         lostCount = 0L
         clockSync.reset()
@@ -287,6 +301,8 @@ class ReceiverService : Service() {
                     if (magic != Protocol.MAGIC_CTRL) continue
                     when (bb.get()) {
                         Protocol.CTRL_PING -> {
+                            senderCtrlAddress = pkt.address
+                            senderCtrlPort = pkt.port
                             if (bb.remaining() >= 8) {
                                 val t1 = bb.long
                                 val t3 = ClockSyncEstimator.nowNs()
@@ -373,9 +389,19 @@ class ReceiverService : Service() {
                     } else {
                         pkt.data.copyOf(pkt.length)
                     }
-                    if (payload.size < Protocol.AUDIO_HEADER_BYTES) continue
+                    if (payload.size < Protocol.FEC_HEADER_BYTES) continue
                     val bb = ByteBuffer.wrap(payload)
-                    if (bb.int != Protocol.MAGIC_AUDIO) continue
+                    val pktMagic = bb.int
+                    if (pktMagic == Protocol.MAGIC_FEC) {
+                        val baseSeq = bb.int
+                        val payloadLen = bb.int
+                        if (payloadLen <= 0 || bb.remaining() < payloadLen) continue
+                        val parity = ByteArray(payloadLen)
+                        bb.get(parity)
+                        tryRecoverWithFecLocked(baseSeq, parity)
+                        continue
+                    }
+                    if (pktMagic != Protocol.MAGIC_AUDIO || payload.size < Protocol.AUDIO_HEADER_BYTES) continue
                     val seq = bb.int
                     val captureNs = bb.long
                     val payloadLen = bb.int
@@ -393,27 +419,58 @@ class ReceiverService : Service() {
                         if (a > peakSample) peakSample = a
                         i += 16
                     }
+                    val missingToNack = ArrayList<Int>(4)
                     val qSize = synchronized(jitterLock) {
-                        // Deduplicate delayed 2x FEC copies silently (only insert if not yet seen/played)
+                        val prevHighest = lastSeqEnqueued
                         if (seq >= nextPlaySeq && !jitterBuffer.containsKey(seq)) {
-                            if (lastSeqEnqueued >= 0 && seq < lastSeqEnqueued) {
+                            if (prevHighest >= 0 && seq < prevHighest) {
                                 reorderedCount++
                             }
                             if (seq > lastSeqEnqueued) {
                                 lastSeqEnqueued = seq
                             }
                             jitterBuffer[seq] = AudioFrame(seq, captureNs, pcm)
+                            // Try instant XOR FEC recovery if parity for this group already arrived
+                            val base = FecCodec.groupBase(seq)
+                            fecParityMap[base]?.let { parity ->
+                                tryRecoverGroup(base, parity)
+                            }
+                            // If a gap > 1 frame appears (burst loss), request instant CTRL_NACK
+                            if (prevHighest >= 0 && seq > prevHighest + 1 && (seq - prevHighest) <= 24) {
+                                val nowNs = System.currentTimeMillis()
+                                for (m in (prevHighest + 1) until seq) {
+                                    if (!jitterBuffer.containsKey(m) && m >= nextPlaySeq) {
+                                        val lastReq = nackSentMs[m] ?: 0L
+                                        if (nowNs - lastReq > 20L) {
+                                            nackSentMs[m] = nowNs
+                                            missingToNack.add(m)
+                                        }
+                                    }
+                                }
+                            }
                             while (jitterBuffer.size > 240) {
                                 jitterBuffer.pollFirstEntry()
                             }
+                            // Prune old parity/nack maps
+                            if (fecParityMap.size > 64) {
+                                val cutoff = lastSeqEnqueued - 64
+                                fecParityMap.keys.removeAll { it < cutoff }
+                            }
+                            if (nackSentMs.size > 128) {
+                                val cutoff = lastSeqEnqueued - 64
+                                nackSentMs.keys.removeAll { it < cutoff }
+                            }
                         }
                         jitterBuffer.size
+                    }
+                    for (missSeq in missingToNack) {
+                        sendNack(missSeq)
                     }
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastStatsMs > 1200) {
                         val lvl = if (peakSample > 200) "AUDIO OK" else "SILENT"
                         emitStatus(
-                            "RX $rxOk · lost $lostCount · fail $rxFail\n$lvl · Q $qSize · ${targetDelayMs} ms",
+                            "RX $rxOk · fec $fecRecoveredCount · arq $nackSentCount · lost $lostCount\n$lvl · Q $qSize · ${targetDelayMs} ms",
                             running = true
                         )
                         lastStatsMs = nowMs
@@ -537,6 +594,47 @@ class ReceiverService : Service() {
                     }
                 }
             }
+        }
+    }
+
+    private fun tryRecoverWithFecLocked(baseSeq: Int, parity: ByteArray) {
+        synchronized(jitterLock) {
+            fecParityMap[baseSeq] = parity
+            tryRecoverGroup(baseSeq, parity)
+        }
+    }
+
+    /** Caller must hold [jitterLock]. */
+    private fun tryRecoverGroup(baseSeq: Int, parity: ByteArray) {
+        val present = HashMap<Int, ByteArray>(Protocol.FEC_GROUP_SIZE)
+        for (offset in 0 until Protocol.FEC_GROUP_SIZE) {
+            val s = baseSeq + offset
+            jitterBuffer[s]?.let { present[s] = it.pcm }
+        }
+        val rec = FecCodec.recoverSingleMissing(baseSeq, parity, present) ?: return
+        val (missingSeq, pcm) = rec
+        if (missingSeq >= nextPlaySeq && !jitterBuffer.containsKey(missingSeq)) {
+            jitterBuffer[missingSeq] = AudioFrame(missingSeq, 0L, pcm)
+            fecRecoveredCount++
+            fecParityMap.remove(baseSeq)
+        }
+    }
+
+    private fun sendNack(missingSeq: Int) {
+        val addr = senderCtrlAddress ?: return
+        val port = senderCtrlPort
+        val sock = controlSocket ?: return
+        if (port <= 0) return
+        val bb = ByteBuffer.allocate(9)
+        bb.putInt(Protocol.MAGIC_CTRL)
+        bb.put(Protocol.CTRL_NACK)
+        bb.putInt(missingSeq)
+        val plain = bb.array()
+        val wire = sessionCrypto?.encrypt(SessionCrypto.DIR_CTRL_R2S, plain) ?: plain
+        try {
+            sock.send(DatagramPacket(wire, wire.size, addr, port))
+            nackSentCount++
+        } catch (_: Exception) {
         }
     }
 

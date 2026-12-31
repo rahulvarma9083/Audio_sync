@@ -23,7 +23,10 @@ object Protocol {
     const val AUDIO_PACKET_BYTES = AUDIO_HEADER_BYTES + PCM_PAYLOAD_BYTES
 
     const val MAGIC_AUDIO = 0x41535943 // "ASYC"
+    const val MAGIC_FEC = 0x41534643   // "ASFC" (XOR parity frame for FEC group)
     const val MAGIC_CTRL = 0x41534354  // "ASCT"
+    const val FEC_GROUP_SIZE = 4       // 1 parity packet per 4 audio packets (+25% overhead)
+    const val FEC_HEADER_BYTES = 12    // magic (4) + baseSeq (4) + payloadLen (4)
     const val DISCOVERY_MSG = "AUDIOSYNC_DISCOVER_V1"
     const val DISCOVERY_ACK = "AUDIOSYNC_RECEIVER_V1"
 
@@ -33,6 +36,7 @@ object Protocol {
     const val CTRL_SET_DELAY: Byte = 3    // Sender -> Receiver (targetDelayMs: Int)
     const val CTRL_PLAY_CHIRP: Byte = 4   // Sender -> Receiver (playAtReceiverTimeNs: Long)
     const val CTRL_CHIRP_ACK: Byte = 5    // Receiver -> Sender (playedAtReceiverTimeNs: Long)
+    const val CTRL_NACK: Byte = 6         // Receiver -> Sender (missingSeq: Int)
 
     // Default buffer/delay settings
     const val DEFAULT_DELAY_MS = 90
