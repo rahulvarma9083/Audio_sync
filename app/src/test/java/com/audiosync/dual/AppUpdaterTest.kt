@@ -32,4 +32,15 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isAllowedApkUrl("https://evil.example.com/app.apk"))
         assertFalse(AppUpdater.isAllowedApkUrl("https://github.com/rahulvarma9083/Audio_sync/archive.zip"))
     }
+
+    @Test
+    fun allowsGitHubSignedUuidRedirect() {
+        assertTrue(
+            AppUpdater.isAllowedRedirectUrl(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/1517840634/9a8a7a52-ff08-4c27-9478-9a9e23e898b9?response-content-disposition=attachment%3Bfilename%3Dapp-debug.apk"
+            )
+        )
+        assertFalse(AppUpdater.isAllowedRedirectUrl("http://release-assets.githubusercontent.com/uuid"))
+        assertFalse(AppUpdater.isAllowedRedirectUrl("https://evil.example.com/uuid"))
+    }
 }

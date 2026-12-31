@@ -54,11 +54,26 @@ object AppUpdater {
         return try {
             val url = URL(urlStr)
             url.protocol.equals("https", ignoreCase = true) &&
-                ALLOWED_HOSTS.any { url.host.equals(it, ignoreCase = true) } &&
+                isAllowedHost(url.host) &&
                 url.path.lowercase().endsWith(".apk")
         } catch (_: Exception) {
             false
         }
+    }
+
+    /** GitHub Releases redirects signed asset downloads to UUID paths without ".apk". */
+    fun isAllowedRedirectUrl(urlStr: String): Boolean {
+        return try {
+            val url = URL(urlStr)
+            url.protocol.equals("https", ignoreCase = true) && isAllowedHost(url.host)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isAllowedHost(host: String): Boolean {
+        val h = host.lowercase()
+        return ALLOWED_HOSTS.any { h == it } || h.endsWith(".githubusercontent.com")
     }
 
     /** Checks GitHub Releases for a newer APK. Returns null if up-to-date, offline, or no APK asset. */
@@ -118,7 +133,7 @@ object AppUpdater {
                 val code = conn.responseCode
                 if (code in 301..308) {
                     val loc = conn.getHeaderField("Location") ?: return null
-                    if (!isAllowedApkUrl(loc)) return null
+                    if (!isAllowedRedirectUrl(loc)) return null
                     currentUrl = loc
                     redirects++
                     continue
