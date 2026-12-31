@@ -4,22 +4,24 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- 5 centered waveform bars matching our Liquid Glass obsidian + white + crimson UI -->
+    <!-- 5 centered monochrome Liquid Glass waveform bars (depth via opacity hierarchy) -->
     <path
-        android:fillAlpha="0.65"
+        android:fillAlpha="0.45"
         android:fillColor="#FFFFFF"
         android:pathData="M30.8,47a3.2,3.2 0 0,1 6.4,0v14a3.2,3.2 0 0,1 -6.4,0z" />
     <path
+        android:fillAlpha="0.78"
         android:fillColor="#FFFFFF"
         android:pathData="M40.8,37a3.2,3.2 0 0,1 6.4,0v34a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillColor="#FA2D48"
+        android:fillColor="#FFFFFF"
         android:pathData="M50.8,30a3.2,3.2 0 0,1 6.4,0v48a3.2,3.2 0 0,1 -6.4,0z" />
     <path
+        android:fillAlpha="0.78"
         android:fillColor="#FFFFFF"
         android:pathData="M60.8,37a3.2,3.2 0 0,1 6.4,0v34a3.2,3.2 0 0,1 -6.4,0z" />
     <path
-        android:fillAlpha="0.65"
+        android:fillAlpha="0.45"
         android:fillColor="#FFFFFF"
         android:pathData="M70.8,47a3.2,3.2 0 0,1 6.4,0v14a3.2,3.2 0 0,1 -6.4,0z" />
 </vector>

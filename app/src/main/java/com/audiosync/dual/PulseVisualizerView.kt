@@ -50,7 +50,7 @@ class PulseVisualizerView @JvmOverloads constructor(
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.rgb(250, 45, 72)
+        color = Color.WHITE
     }
     private val pathMain = Path()
     private val pathEcho = Path()

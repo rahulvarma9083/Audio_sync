@@ -18,7 +18,7 @@
                 android:type="radial" />
         </shape>
     </item>
-    <!-- Subtle warm-crimson ambient mist (bottom-right, Apple Music / LastWave touch) -->
+    <!-- Subtle cool silver ambient mist (bottom-right) -->
     <item>
         <shape android:shape="rectangle">
             <gradient
@@ -26,7 +26,7 @@
                 android:centerY="0.72"
                 android:endColor="#00000000"
                 android:gradientRadius="360dp"
-                android:startColor="#26FA2D48"
+                android:startColor="#1EFFFFFF"
                 android:type="radial" />
         </shape>
     </item>
